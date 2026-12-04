@@ -3,10 +3,15 @@
 //   cookillm-inspect <model_dir>            config summary, then the tensor listing
 //   cookillm-inspect --tensors <model_dir>  tensor listing only
 
+#include "cookillm/config.hpp"
 #include "core/build_info.hpp"
 #include "io/checkpoint.hpp"
 #include "io/model_config.hpp"
 #include "report.hpp"
+
+#if COOKILLM_WITH_CUDA
+#include "core/cuda_build_info.hpp"
+#endif
 
 #include <cstdio>
 #include <string>
@@ -17,6 +22,16 @@ namespace {
 int usage() {
   std::fputs("usage: cookillm-inspect [--tensors] <model_dir>\n", stderr);
   return 2;
+}
+
+// The compilers behind each backend in this binary, for example
+// "host gcc 16.2.1, cuda nvcc 13.5.37 with gcc 16.2.1".
+std::string build_line() {
+  std::string line = "host " + cookillm::host_build_info();
+#if COOKILLM_WITH_CUDA
+  line += ", cuda " + cookillm::cuda_build_info();
+#endif
+  return line;
 }
 
 int fail(const cookillm::Status& status) {
@@ -48,7 +63,7 @@ int main(int argc, char** argv) {
     if (!config.is_ok()) {
       return fail(config.status());
     }
-    std::printf("build %s\n%s", cookillm::cuda_build_info().c_str(),
+    std::printf("build %s\n%s", build_line().c_str(),
                 cookillm::inspect::config_summary(config.value()).c_str());
   }
 

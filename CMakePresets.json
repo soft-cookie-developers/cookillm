@@ -7,8 +7,14 @@
       "hidden": true,
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": { "CMAKE_CXX_COMPILER": "/usr/bin/g++" }
+    },
+    {
+      "name": "cuda",
+      "hidden": true,
+      "inherits": "base",
       "cacheVariables": {
-        "CMAKE_CXX_COMPILER": "/usr/bin/g++",
+        "COOKILLM_ENABLE_CUDA": "ON",
         "CMAKE_CUDA_COMPILER": "/opt/cuda/bin/nvcc",
         "CMAKE_CUDA_HOST_COMPILER": "/usr/bin/g++",
         "CMAKE_CUDA_ARCHITECTURES": "86"
@@ -16,24 +22,30 @@
     },
     {
       "name": "release",
-      "inherits": "base",
+      "inherits": "cuda",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
     },
     {
       "name": "debug",
-      "inherits": "base",
+      "inherits": "cuda",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
     },
     {
       "name": "asan",
-      "inherits": "base",
+      "inherits": "cuda",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "COOKILLM_SANITIZE": "ON" }
+    },
+    {
+      "name": "host",
+      "inherits": "base",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug", "COOKILLM_ENABLE_CUDA": "OFF" }
     }
   ],
   "buildPresets": [
     { "name": "release", "configurePreset": "release" },
     { "name": "debug", "configurePreset": "debug" },
-    { "name": "asan", "configurePreset": "asan" }
+    { "name": "asan", "configurePreset": "asan" },
+    { "name": "host", "configurePreset": "host" }
   ],
   "testPresets": [
     { "name": "release", "configurePreset": "release", "output": { "outputOnFailure": true } },
@@ -46,6 +58,7 @@
         "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1",
         "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"
       }
-    }
+    },
+    { "name": "host", "configurePreset": "host", "output": { "outputOnFailure": true } }
   ]
 }

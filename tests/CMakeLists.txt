@@ -15,10 +15,12 @@ target_link_libraries(cookillm_test_support PUBLIC GTest::gtest PRIVATE cookillm
 
 add_executable(cookillm_core_tests
   core/status_test.cpp
+  core/device_test.cpp
   core/dtype_test.cpp
   core/tensor_view_test.cpp
   core/device_buffer_test.cpp
-  core/device_arena_test.cpp)
+  core/device_arena_test.cpp
+  core/backend_test.cpp)
 target_link_libraries(cookillm_core_tests PRIVATE cookillm_core GTest::gtest_main cookillm_warnings)
 gtest_discover_tests(cookillm_core_tests)
 
