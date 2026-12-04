@@ -3,6 +3,7 @@
 // A non-owning view of a tensor in host or device memory: pointer, element type, shape and strides.
 // Views never allocate or free; whoever owns the memory must outlive every view of it.
 
+#include "core/device.hpp"
 #include "core/dtype.hpp"
 #include "core/status.hpp"
 
@@ -14,8 +15,6 @@
 #include <string>
 
 namespace cookillm {
-
-enum class Device { kHost, kCuda };
 
 inline constexpr int kMaxRank = 6;
 
