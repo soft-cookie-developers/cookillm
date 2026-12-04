@@ -1,0 +1,17 @@
+BasedOnStyle: LLVM
+ColumnLimit: 100
+IndentWidth: 2
+PointerAlignment: Left
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+IncludeBlocks: Regroup
+IncludeCategories:
+  - Regex: '^"'
+    Priority: 1
+  - Regex: '^<(cuda|cuda_runtime|cuda_runtime_api)'
+    Priority: 3
+  - Regex: '^<(gtest|nlohmann)/'
+    Priority: 4
+  - Regex: '^<'
+    Priority: 2
