@@ -3,6 +3,7 @@ add_library(cookillm_core STATIC
   core/status.cpp
   core/device.cpp
   core/dtype.cpp
+  core/half.cpp
   core/tensor_view.cpp
   core/allocator.cpp
   core/device_buffer.cpp
@@ -38,4 +39,21 @@ add_library(cookillm_io STATIC
   io/model_config.cpp)
 target_link_libraries(cookillm_io
   PUBLIC cookillm_core cookillm_json
+  PRIVATE cookillm_warnings)
+
+# Kernels: backend-neutral entry points that check arguments and dispatch, host implementations,
+# and CUDA implementations when that backend is built.
+add_library(cookillm_kernels STATIC
+  kernels/dequant.cpp
+  kernels/host/dequant_int4.cpp)
+target_link_libraries(cookillm_kernels PUBLIC cookillm_core PRIVATE cookillm_warnings)
+if(COOKILLM_ENABLE_CUDA)
+  target_sources(cookillm_kernels PRIVATE kernels/cuda/dequant_int4.cu)
+  target_link_libraries(cookillm_kernels PUBLIC cookillm_core_cuda)
+endif()
+
+# Model-level pieces: moving checkpoint tensors onto a backend.
+add_library(cookillm_model STATIC model/weights.cpp)
+target_link_libraries(cookillm_model
+  PUBLIC cookillm_core cookillm_io
   PRIVATE cookillm_warnings)
