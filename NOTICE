@@ -1,0 +1,18 @@
+cookiLLM
+Copyright 2026 cookisoft
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party components
+----------------------
+
+nlohmann/json 3.12.0 (third_party/nlohmann/json.hpp)
+Copyright (c) 2013-2025 Niels Lohmann
+Licensed under the MIT License (see third_party/nlohmann/LICENSE.MIT).
+
+GoogleTest (used only to build the tests; taken from the system or fetched by CMake)
+Copyright 2008 Google Inc.
+Licensed under the BSD 3-Clause License.
+
+Sections for Marlin (IST-DASLab, Apache License 2.0, as carried in vLLM) and any other vendored
+vLLM code will be added here when that code is vendored.
