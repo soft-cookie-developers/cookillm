@@ -9,14 +9,22 @@ set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest)
 include(GoogleTest)
 
-add_library(cookillm_test_support STATIC support/temp_dir.cpp)
+add_library(cookillm_test_support STATIC
+  support/temp_dir.cpp
+  support/npy.cpp
+  support/host_env.cpp)
 target_include_directories(cookillm_test_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(cookillm_test_support PUBLIC GTest::gtest PRIVATE cookillm_warnings)
+target_compile_definitions(cookillm_test_support
+  PRIVATE COOKILLM_HOST_ENV_PATH="${PROJECT_SOURCE_DIR}/host.env")
+target_link_libraries(cookillm_test_support
+  PUBLIC GTest::gtest cookillm_core
+  PRIVATE cookillm_warnings)
 
 add_executable(cookillm_core_tests
   core/status_test.cpp
   core/device_test.cpp
   core/dtype_test.cpp
+  core/half_test.cpp
   core/tensor_view_test.cpp
   core/device_buffer_test.cpp
   core/device_arena_test.cpp
@@ -32,6 +40,36 @@ add_executable(cookillm_io_tests
 target_link_libraries(cookillm_io_tests
   PRIVATE cookillm_io cookillm_test_support GTest::gtest_main cookillm_warnings)
 gtest_discover_tests(cookillm_io_tests)
+
+add_executable(cookillm_kernel_tests
+  kernels/dequant_test.cpp
+  model/weights_test.cpp
+  io/safetensors_writer.cpp)
+target_include_directories(cookillm_kernel_tests PRIVATE core io)
+target_link_libraries(cookillm_kernel_tests
+  PRIVATE cookillm_kernels cookillm_model cookillm_test_support GTest::gtest_main cookillm_warnings)
+gtest_discover_tests(cookillm_kernel_tests)
+
+# Host kernels against references from tools/ref on real checkpoint rows. Skips without host.env
+# settings or reference files.
+add_executable(cookillm_reference_tests reference/dequant_reference_test.cpp)
+target_link_libraries(cookillm_reference_tests
+  PRIVATE cookillm_kernels cookillm_model cookillm_test_support GTest::gtest_main cookillm_warnings)
+gtest_discover_tests(cookillm_reference_tests)
+
+# Tests that run on the GPU, only when asked for: the GPU is normally busy serving.
+option(COOKILLM_GPU_TESTS "Build and register the tests that run on the GPU" OFF)
+if(COOKILLM_GPU_TESTS)
+  if(NOT COOKILLM_ENABLE_CUDA)
+    message(FATAL_ERROR "COOKILLM_GPU_TESTS needs COOKILLM_ENABLE_CUDA")
+  endif()
+  add_executable(cookillm_gpu_tests gpu/cuda_backend_test.cpp)
+  target_link_libraries(cookillm_gpu_tests
+    PRIVATE cookillm_kernels cookillm_model cookillm_test_support GTest::gtest_main
+            cookillm_warnings)
+  # Discovered when ctest runs, not at build time, so building never starts the binary.
+  gtest_discover_tests(cookillm_gpu_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS gpu)
+endif()
 
 # The C++ loader against the stdlib-only Python reader, byte for byte, on the real checkpoint.
 # Skipped (exit 77) when host.env does not name a model directory.

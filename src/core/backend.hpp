@@ -20,6 +20,7 @@
 #include "core/status.hpp"
 #include "core/tensor_view.hpp"
 
+#include <cstddef>
 #include <string_view>
 
 namespace cookillm {
@@ -39,6 +40,14 @@ public:
 
   // Blocks until all work queued so far has finished, and reports the first error it raised.
   virtual Status synchronize() = 0;
+
+  // Queues a copy of `bytes` from host memory at `src` to this backend's memory at `dst`. `src`
+  // must stay valid and unchanged until synchronize() returns.
+  virtual Status copy_to_device(void* dst, const void* src, std::size_t bytes) = 0;
+
+  // Queues a copy of `bytes` from this backend's memory at `src` to host memory at `dst`. Read
+  // `dst` only after synchronize() returns.
+  virtual Status copy_to_host(void* dst, const void* src, std::size_t bytes) = 0;
 
 protected:
   Backend() = default;

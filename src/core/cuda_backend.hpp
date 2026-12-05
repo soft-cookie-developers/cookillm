@@ -7,6 +7,7 @@
 #include "core/cuda_allocator.hpp"
 #include "core/stream.hpp"
 
+#include <cstddef>
 #include <utility>
 
 #include <cuda_runtime_api.h>
@@ -24,6 +25,10 @@ public:
   Device device() const override { return Device::kCuda; }
   Allocator& allocator() override { return allocator_; }
   Status synchronize() override { return stream_.synchronize(); }
+
+  // Both copies are queued on stream() with cudaMemcpyAsync.
+  Status copy_to_device(void* dst, const void* src, std::size_t bytes) override;
+  Status copy_to_host(void* dst, const void* src, std::size_t bytes) override;
 
   // The stream this backend's kernels are launched on.
   cudaStream_t stream() const { return stream_.get(); }
