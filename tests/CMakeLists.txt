@@ -12,7 +12,9 @@ include(GoogleTest)
 add_library(cookillm_test_support STATIC
   support/temp_dir.cpp
   support/npy.cpp
-  support/host_env.cpp)
+  support/host_env.cpp
+  support/compare.cpp
+  support/linear_refs.cpp)
 target_include_directories(cookillm_test_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(cookillm_test_support
   PRIVATE COOKILLM_HOST_ENV_PATH="${PROJECT_SOURCE_DIR}/host.env")
@@ -43,6 +45,8 @@ gtest_discover_tests(cookillm_io_tests)
 
 add_executable(cookillm_kernel_tests
   kernels/dequant_test.cpp
+  kernels/linear_test.cpp
+  kernels/marlin_scale_layout_test.cpp
   model/weights_test.cpp
   io/safetensors_writer.cpp)
 target_include_directories(cookillm_kernel_tests PRIVATE core io)
@@ -52,7 +56,9 @@ gtest_discover_tests(cookillm_kernel_tests)
 
 # Host kernels against references from tools/ref on real checkpoint rows. Skips without host.env
 # settings or reference files.
-add_executable(cookillm_reference_tests reference/dequant_reference_test.cpp)
+add_executable(cookillm_reference_tests
+  reference/dequant_reference_test.cpp
+  reference/int4_linear_reference_test.cpp)
 target_link_libraries(cookillm_reference_tests
   PRIVATE cookillm_kernels cookillm_model cookillm_test_support GTest::gtest_main cookillm_warnings)
 gtest_discover_tests(cookillm_reference_tests)
@@ -63,7 +69,9 @@ if(COOKILLM_GPU_TESTS)
   if(NOT COOKILLM_ENABLE_CUDA)
     message(FATAL_ERROR "COOKILLM_GPU_TESTS needs COOKILLM_ENABLE_CUDA")
   endif()
-  add_executable(cookillm_gpu_tests gpu/cuda_backend_test.cpp)
+  add_executable(cookillm_gpu_tests
+    gpu/cuda_backend_test.cpp
+    gpu/int4_linear_gpu_test.cpp)
   target_link_libraries(cookillm_gpu_tests
     PRIVATE cookillm_kernels cookillm_model cookillm_test_support GTest::gtest_main
             cookillm_warnings)

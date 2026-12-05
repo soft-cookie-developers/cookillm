@@ -42,7 +42,10 @@ TEST(CudaBackend, RoundTripsBytesThroughAnArena) {
   EXPECT_EQ(back, source);
 }
 
-TEST(CudaBackend, ReportsAnOversizedAllocation) {
+// Tests in the CudaApiErrors suite make a CUDA API call fail on purpose. tools/gpu/memcheck.sh runs
+// them in their own compute-sanitizer pass with API error reports off, so that the error they
+// expect is not counted while every other test still runs with API errors reported.
+TEST(CudaApiErrors, ReportsAnOversizedAllocation) {
   CudaBackend backend = CudaBackend::create().value();
   const Status status = DeviceArena::create(backend.allocator(), std::size_t{1} << 40).status();
   EXPECT_FALSE(status.is_ok());

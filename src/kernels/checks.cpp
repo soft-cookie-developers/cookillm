@@ -1,0 +1,35 @@
+#include "kernels/checks.hpp"
+
+namespace cookillm::kernel_checks {
+
+Status invalid(const char* kernel, const std::string& what) {
+  return Status(StatusCode::kInvalidArgument, std::string(kernel) + ": " + what);
+}
+
+Status check_matrix(const Backend& backend, const TensorView& view, const char* kernel,
+                    const char* name, DType dtype) {
+  COOKILLM_RETURN_IF_ERROR(require_device(backend, view, name));
+  if (view.dtype() != dtype) {
+    return invalid(kernel, std::string(name) + " is " + std::string(dtype_name(view.dtype())) +
+                               ", expected " + std::string(dtype_name(dtype)));
+  }
+  if (view.rank() != 2) {
+    return invalid(kernel, std::string(name) + " has shape " + view.shape().to_string() +
+                               ", expected rank 2");
+  }
+  if (!view.is_contiguous()) {
+    return invalid(kernel, std::string(name) + " is not contiguous");
+  }
+  return Status::ok();
+}
+
+Status check_shape(const TensorView& view, const Dims& expected, const char* kernel,
+                   const char* name) {
+  if (view.shape() == expected) {
+    return Status::ok();
+  }
+  return invalid(kernel, std::string(name) + " has shape " + view.shape().to_string() +
+                             ", expected " + expected.to_string());
+}
+
+} // namespace cookillm::kernel_checks

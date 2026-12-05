@@ -14,9 +14,18 @@
 
 namespace cookillm {
 
+// Device limits kernels size their launches by, read once when the backend is created.
+struct CudaDeviceProperties {
+  int device = 0;
+  int compute_capability = 0; // 86 for sm_86
+  int multiprocessor_count = 0;
+  // Dynamic shared memory one block may use after opting in with cudaFuncSetAttribute.
+  int max_shared_memory_per_block_optin = 0;
+};
+
 class CudaBackend final : public Backend {
 public:
-  // Creates the stream on the current CUDA device.
+  // Creates the stream on the current CUDA device and reads its properties.
   static Result<CudaBackend> create();
 
   CudaBackend(CudaBackend&&) = default;
@@ -33,11 +42,15 @@ public:
   // The stream this backend's kernels are launched on.
   cudaStream_t stream() const { return stream_.get(); }
 
+  const CudaDeviceProperties& properties() const { return properties_; }
+
 private:
-  explicit CudaBackend(Stream stream) : stream_(std::move(stream)) {}
+  CudaBackend(Stream stream, CudaDeviceProperties properties)
+      : stream_(std::move(stream)), properties_(properties) {}
 
   CudaAllocator allocator_;
   Stream stream_;
+  CudaDeviceProperties properties_;
 };
 
 } // namespace cookillm
