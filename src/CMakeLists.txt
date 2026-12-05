@@ -44,12 +44,23 @@ target_link_libraries(cookillm_io
 # Kernels: backend-neutral entry points that check arguments and dispatch, host implementations,
 # and CUDA implementations when that backend is built.
 add_library(cookillm_kernels STATIC
+  kernels/checks.cpp
   kernels/dequant.cpp
-  kernels/host/dequant_int4.cpp)
+  kernels/linear.cpp
+  kernels/host/dequant_int4.cpp
+  kernels/host/int4_linear.cpp)
 target_link_libraries(cookillm_kernels PUBLIC cookillm_core PRIVATE cookillm_warnings)
 if(COOKILLM_ENABLE_CUDA)
-  target_sources(cookillm_kernels PRIVATE kernels/cuda/dequant_int4.cu)
-  target_link_libraries(cookillm_kernels PUBLIC cookillm_core_cuda)
+  target_sources(cookillm_kernels PRIVATE
+    kernels/cuda/dequant_int4.cu
+    kernels/cuda/int4_linear.cu
+    kernels/cuda/marlin/marlin_gemm.cu
+    kernels/cuda/marlin/marlin_repack.cu
+    kernels/cuda/marlin/marlin_kernels_m1.cu
+    kernels/cuda/marlin/marlin_kernels_m2.cu
+    kernels/cuda/marlin/marlin_kernels_m3.cu
+    kernels/cuda/marlin/marlin_kernels_m4.cu)
+  target_link_libraries(cookillm_kernels PUBLIC cookillm_core_cuda PRIVATE cookillm_marlin)
 endif()
 
 # Model-level pieces: moving checkpoint tensors onto a backend.

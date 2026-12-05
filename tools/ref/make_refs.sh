@@ -13,9 +13,16 @@ source "$host_env"
 : "${COOKILLM_REF_DIR:?set in host.env}"
 : "${COOKILLM_REF_PYTHON:?set in host.env}"
 
-layer=model.language_model.layers.0.mlp.down_proj
+down_proj=model.language_model.layers.0.mlp.down_proj
 export CUDA_VISIBLE_DEVICES=
-"$COOKILLM_REF_PYTHON" -I "$here/dequant_int4.py" "$COOKILLM_MODEL_DIR" "$layer" 0 64 \
-  "$COOKILLM_REF_DIR/dequant_int4/$layer.rows0-64.npy"
-"$COOKILLM_REF_PYTHON" -I "$here/dequant_int4.py" "$COOKILLM_MODEL_DIR" "$layer" 5056 64 \
-  "$COOKILLM_REF_DIR/dequant_int4/$layer.rows5056-5120.npy"
+"$COOKILLM_REF_PYTHON" -I "$here/dequant_int4.py" "$COOKILLM_MODEL_DIR" "$down_proj" 0 64 \
+  "$COOKILLM_REF_DIR/dequant_int4/$down_proj.rows0-64.npy"
+"$COOKILLM_REF_PYTHON" -I "$here/dequant_int4.py" "$COOKILLM_MODEL_DIR" "$down_proj" 5056 64 \
+  "$COOKILLM_REF_DIR/dequant_int4/$down_proj.rows5056-5120.npy"
+
+for layer in model.language_model.layers.0.mlp.down_proj model.language_model.layers.0.mlp.gate_proj; do
+  "$COOKILLM_REF_PYTHON" -I "$here/int4_linear.py" "$COOKILLM_MODEL_DIR" "$layer" 256 \
+    "$COOKILLM_REF_DIR/int4_linear"
+  "$COOKILLM_REF_PYTHON" -I "$here/marlin_scales.py" "$COOKILLM_MODEL_DIR" "$layer" \
+    "$COOKILLM_REF_DIR/marlin_scales/$layer.npy"
+done

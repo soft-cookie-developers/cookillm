@@ -1,6 +1,7 @@
 #include "kernels/dequant.hpp"
 
 #include "cookillm/config.hpp"
+#include "kernels/checks.hpp"
 #include "kernels/host/dequant_int4.hpp"
 
 #if COOKILLM_WITH_CUDA
@@ -8,57 +9,34 @@
 #include "kernels/cuda/dequant_int4.hpp"
 #endif
 
+#include <cstdint>
 #include <string>
 
 namespace cookillm {
-namespace {
 
-Status invalid(const std::string& what) {
-  return Status(StatusCode::kInvalidArgument, "dequantize_int4: " + what);
-}
-
-Status check_tensor(const Backend& backend, const TensorView& view, const char* name, DType dtype) {
-  COOKILLM_RETURN_IF_ERROR(require_device(backend, view, name));
-  if (view.dtype() != dtype) {
-    return invalid(std::string(name) + " is " + std::string(dtype_name(view.dtype())) +
-                   ", expected " + std::string(dtype_name(dtype)));
-  }
-  if (view.rank() != 2) {
-    return invalid(std::string(name) + " has shape " + view.shape().to_string() +
-                   ", expected rank 2");
-  }
-  if (!view.is_contiguous()) {
-    return invalid(std::string(name) + " is not contiguous");
-  }
-  return Status::ok();
-}
-
-} // namespace
+using kernel_checks::check_matrix;
+using kernel_checks::check_shape;
 
 Status dequantize_int4(Backend& backend, const TensorView& out, const TensorView& packed,
                        const TensorView& scales, int group_size) {
-  COOKILLM_RETURN_IF_ERROR(check_tensor(backend, out, "out", DType::kF32));
-  COOKILLM_RETURN_IF_ERROR(check_tensor(backend, packed, "packed", DType::kI32));
-  COOKILLM_RETURN_IF_ERROR(check_tensor(backend, scales, "scales", DType::kF16));
+  constexpr const char* kName = "dequantize_int4";
+  COOKILLM_RETURN_IF_ERROR(check_matrix(backend, out, kName, "out", DType::kF32));
+  COOKILLM_RETURN_IF_ERROR(check_matrix(backend, packed, kName, "packed", DType::kI32));
+  COOKILLM_RETURN_IF_ERROR(check_matrix(backend, scales, kName, "scales", DType::kF16));
   if (group_size <= 0 || group_size % 8 != 0) {
-    return invalid("group_size " + std::to_string(group_size) + " is not a positive multiple of 8");
+    return kernel_checks::invalid(kName, "group_size " + std::to_string(group_size) +
+                                             " is not a positive multiple of 8");
   }
 
   const std::int64_t rows = out.shape()[0];
   const std::int64_t cols = out.shape()[1];
   if (cols % group_size != 0) {
-    return invalid("out has " + std::to_string(cols) + " columns, not a multiple of group_size " +
-                   std::to_string(group_size));
+    return kernel_checks::invalid(kName, "out has " + std::to_string(cols) +
+                                             " columns, not a multiple of group_size " +
+                                             std::to_string(group_size));
   }
-  if (packed.shape() != Dims({rows, cols / 8})) {
-    return invalid("packed has shape " + packed.shape().to_string() + " but out " +
-                   out.shape().to_string() + " needs " + Dims({rows, cols / 8}).to_string());
-  }
-  if (scales.shape() != Dims({rows, cols / group_size})) {
-    return invalid("scales has shape " + scales.shape().to_string() + " but out " +
-                   out.shape().to_string() + " needs " +
-                   Dims({rows, cols / group_size}).to_string());
-  }
+  COOKILLM_RETURN_IF_ERROR(check_shape(packed, Dims({rows, cols / 8}), kName, "packed"));
+  COOKILLM_RETURN_IF_ERROR(check_shape(scales, Dims({rows, cols / group_size}), kName, "scales"));
 
   switch (backend.device()) {
   case Device::kHost:
@@ -74,8 +52,9 @@ Status dequantize_int4(Backend& backend, const TensorView& out, const TensorView
   case Device::kMetal:
     break;
   }
-  return invalid("no implementation for " + std::string(device_name(backend.device())) +
-                 " in this build");
+  return kernel_checks::invalid(kName, "no implementation for " +
+                                           std::string(device_name(backend.device())) +
+                                           " in this build");
 }
 
 } // namespace cookillm
