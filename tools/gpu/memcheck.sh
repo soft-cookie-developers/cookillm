@@ -6,12 +6,15 @@
 # the engine reports it, so they run with API error reports off; memory access checks stay on.
 # Every other test runs with API errors reported.
 #
-# usage: tools/gpu/memcheck.sh [build/gpu]
+# usage: tools/gpu/memcheck.sh [build/gpu] [filter]
+#   filter  a gtest filter of tests to check, '*' by default. The CudaApiErrors pass runs whether
+#           or not the filter names it.
 # COMPUTE_SANITIZER names the binary when it is not on PATH, for example
 # /opt/cuda/bin/compute-sanitizer.
 set -euo pipefail
 
 build_dir=${1:-build/gpu}
+filter=${2:-*}
 tests=$build_dir/tests/cookillm_gpu_tests
 expected_errors='CudaApiErrors.*'
 sanitizer=${COMPUTE_SANITIZER:-compute-sanitizer}
@@ -26,9 +29,9 @@ if ! "$tests" --gtest_list_tests --gtest_filter="$expected_errors" | grep -q '^ 
   exit 2
 fi
 
-echo "== memcheck: all tests except $expected_errors"
+echo "== memcheck: $filter, except $expected_errors"
 "$sanitizer" --tool memcheck --error-exitcode 1 \
-  "$tests" --gtest_filter="-$expected_errors"
+  "$tests" --gtest_filter="$filter-$expected_errors"
 
 echo "== memcheck: $expected_errors, API error reports off"
 "$sanitizer" --tool memcheck --error-exitcode 1 --report-api-errors no \
