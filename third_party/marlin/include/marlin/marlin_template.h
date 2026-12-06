@@ -1908,6 +1908,12 @@ __global__ void Marlin(
         }
       }
 
+      // cookiLLM: sh_red aliases sh_b, and the main loop's last
+      // fetch_to_registers(k + 1, ...) reads sh_b after the last barrier, so
+      // without this barrier one warp's reduction writes race another warp's
+      // look-ahead read (compute-sanitizer racecheck reports it). The read is
+      // discarded, so results do not change; the barrier orders the accesses.
+      __syncthreads();
       thread_block_reduce();
 
       if (has_bias && last) {
