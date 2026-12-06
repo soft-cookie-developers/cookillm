@@ -73,10 +73,18 @@ gtest_discover_tests(cookillm_kernel_tests)
 
 add_executable(cookillm_runtime_tests
   runtime/sampler_test.cpp
-  runtime/sequences_test.cpp)
+  runtime/sequences_test.cpp
+  runtime/logprobs_test.cpp)
 target_link_libraries(cookillm_runtime_tests
   PRIVATE cookillm_runtime GTest::gtest_main cookillm_warnings)
 gtest_discover_tests(cookillm_runtime_tests)
+
+# The pieces the apps share that need no model.
+add_executable(cookillm_app_tests apps/token_ids_test.cpp)
+target_include_directories(cookillm_app_tests PRIVATE ${PROJECT_SOURCE_DIR}/apps)
+target_link_libraries(cookillm_app_tests
+  PRIVATE cookillm_app_common GTest::gtest_main cookillm_warnings)
+gtest_discover_tests(cookillm_app_tests)
 
 # Host kernels against references from tools/ref on real checkpoint rows. Skips without host.env
 # settings or reference files.

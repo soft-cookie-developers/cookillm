@@ -2,6 +2,7 @@
 
 // The command line of cookillm-generate.
 
+#include "../common/device.hpp"
 #include "core/status.hpp"
 #include "runtime/sampler.hpp"
 
@@ -11,14 +12,12 @@
 
 namespace cookillm::generate {
 
-enum class DeviceChoice { kCuda, kHost };
-
 struct Options {
   std::string model_dir;
   std::vector<std::int32_t> prompt_ids;
   int max_new_tokens = 32;
   SamplingParams sampling;
-  DeviceChoice device = DeviceChoice::kCuda;
+  apps::DeviceChoice device = apps::DeviceChoice::kCuda;
   bool ignore_eos = false;
 };
 
