@@ -9,24 +9,18 @@ usage: int4_linear.py <model_dir> <layer> <rows> <out_dir>
   layer is the module name, for example model.language_model.layers.0.mlp.down_proj
 """
 
-import json
 import sys
 from pathlib import Path
 
-import numpy as np
-import torch
-from compressed_tensors.compressors.pack_quantized.helpers import unpack_from_int32
-from compressed_tensors.quantization import QuantizationArgs
-from compressed_tensors.quantization.lifecycle.forward import dequantize
-from safetensors import safe_open
+# Run with -I, which leaves this script's directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-GROUP_SIZE = 128
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+
+from checkpoint import Checkpoint, int4_weight  # noqa: E402
+
 SEED = 20261205
-
-
-def read_tensor(model_dir: Path, weight_map: dict, name: str) -> torch.Tensor:
-    with safe_open(model_dir / weight_map[name], framework="pt", device="cpu") as f:
-        return f.get_tensor(name)
 
 
 def main() -> int:
@@ -38,15 +32,8 @@ def main() -> int:
     rows = int(sys.argv[3])
     out_dir = Path(sys.argv[4])
 
-    weight_map = json.loads((model_dir / "model.safetensors.index.json").read_text())["weight_map"]
-    packed = read_tensor(model_dir, weight_map, layer + ".weight_packed")
-    scale = read_tensor(model_dir, weight_map, layer + ".weight_scale")
-    out_features, in_features = read_tensor(model_dir, weight_map, layer + ".weight_shape").tolist()
-
-    q = unpack_from_int32(packed, 4, torch.Size([out_features, in_features]), packed_dim=1)
-    args = QuantizationArgs(num_bits=4, type="int", symmetric=True, group_size=GROUP_SIZE,
-                            strategy="group")
-    weight = dequantize(q, scale.to(torch.bfloat16), args=args, dtype=torch.bfloat16)
+    weight = int4_weight(Checkpoint(model_dir), layer)
+    out_features, in_features = weight.shape
 
     generator = torch.Generator().manual_seed(SEED)
     x = torch.randn(rows, in_features, generator=generator).to(torch.bfloat16)

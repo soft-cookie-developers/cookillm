@@ -26,3 +26,8 @@ for layer in model.language_model.layers.0.mlp.down_proj model.language_model.la
   "$COOKILLM_REF_PYTHON" -I "$here/marlin_scales.py" "$COOKILLM_MODEL_DIR" "$layer" \
     "$COOKILLM_REF_DIR/marlin_scales/$layer.npy"
 done
+
+"$COOKILLM_REF_PYTHON" -I "$here/embedding.py" "$COOKILLM_MODEL_DIR" "$COOKILLM_REF_DIR/embedding"
+"$COOKILLM_REF_PYTHON" -I "$here/norms.py" "$COOKILLM_MODEL_DIR" "$COOKILLM_REF_DIR/norms"
+"$COOKILLM_REF_PYTHON" -I "$here/rope.py" "$COOKILLM_MODEL_DIR" "$COOKILLM_REF_DIR/rope"
+"$COOKILLM_REF_PYTHON" -I "$here/ffn_block.py" "$COOKILLM_MODEL_DIR" 64 "$COOKILLM_REF_DIR/ffn_block"

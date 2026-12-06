@@ -9,6 +9,7 @@
 #include "kernels/cuda/int4_linear.hpp"
 #endif
 
+#include <cstddef>
 #include <string>
 
 namespace cookillm {
@@ -18,6 +19,15 @@ using kernel_checks::check_shape;
 using kernel_checks::invalid;
 
 namespace {
+
+// A contiguous copy of `view` in memory from `arena`, on the backend's device.
+Result<TensorView> copy_into(Backend& backend, DeviceArena& arena, const TensorView& view) {
+  void* data = nullptr;
+  COOKILLM_ASSIGN_OR_RETURN(data, arena.allocate(static_cast<std::size_t>(view.nbytes())));
+  COOKILLM_RETURN_IF_ERROR(
+      backend.copy_to_device(data, view.data(), static_cast<std::size_t>(view.nbytes())));
+  return TensorView::contiguous(data, view.dtype(), view.shape(), backend.device());
+}
 
 Status unsupported(const char* kernel, const Backend& backend) {
   return invalid(kernel, "no implementation for " + std::string(device_name(backend.device())) +
@@ -52,9 +62,19 @@ Result<Int4Linear> prepare_int4_linear(Backend& backend, DeviceArena& arena,
 
   switch (backend.device()) {
   case Device::kHost: {
+    // The host multiplies the checkpoint layout as it is. It is copied, so that on every backend
+    // the inputs may be released once preparation has run.
+    const DeviceArena::Mark start = arena.mark();
+    Result<TensorView> weight = copy_into(backend, arena, packed);
+    Result<TensorView> scale_copy =
+        weight.is_ok() ? copy_into(backend, arena, scales) : Result<TensorView>(weight.status());
+    if (!scale_copy.is_ok()) {
+      COOKILLM_RETURN_IF_ERROR(arena.release_to(start));
+      return scale_copy.status();
+    }
     Int4Linear weights;
-    weights.weight = packed;
-    weights.scales = scales;
+    weights.weight = weight.value();
+    weights.scales = scale_copy.value();
     weights.in_features = in_features;
     weights.out_features = out_features;
     weights.group_size = group_size;

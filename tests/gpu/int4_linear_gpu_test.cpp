@@ -8,7 +8,7 @@
 #include "kernels/linear.hpp"
 #include "model/weights.hpp"
 #include "support/compare.hpp"
-#include "support/linear_refs.hpp"
+#include "support/refs.hpp"
 
 #include <cstdint>
 #include <span>

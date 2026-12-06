@@ -10,7 +10,7 @@
 #include "kernels/linear.hpp"
 #include "model/weights.hpp"
 #include "support/compare.hpp"
-#include "support/linear_refs.hpp"
+#include "support/refs.hpp"
 
 #include <cstdint>
 #include <span>
@@ -36,7 +36,8 @@ TEST_P(Int4LinearReference, HostMatchesDequantizeThenMatmul) {
   const testing::LinearRefs& refs = loaded.value();
   const ShardedCheckpoint checkpoint = ShardedCheckpoint::open(refs.model_dir).value();
   HostBackend backend;
-  DeviceArena arena = DeviceArena::create(backend.allocator(), std::size_t{64} << 20).value();
+  // The upload and the prepared copy of either layer, about 46 MB each.
+  DeviceArena arena = DeviceArena::create(backend.allocator(), std::size_t{128} << 20).value();
   const TensorView packed =
       upload_tensor(backend, arena, checkpoint, layer + ".weight_packed").value();
   const TensorView scales =

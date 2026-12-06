@@ -28,8 +28,9 @@ struct Int4Linear {
 // Prepares checkpoint weights for int4_linear on `backend`. `packed` (I32 [out, in / 8]) and
 // `scales` (F16 [out, in / group_size]) are the compressed-tensors pack-quantized tensors, already
 // on the backend's device, for example from upload_tensor(). Any memory the prepared layout needs
-// comes from `arena`; temporary memory is given back before returning. The inputs may be released
-// once the work queued here has run.
+// comes from `arena`, which then holds everything the prepared weights refer to; temporary
+// memory is given back before returning, and a failure leaves the arena as it was. The inputs may
+// be released once the work queued here has run.
 //
 // The CUDA backend supports group_size 128 with out a multiple of 64 and in a multiple of 128.
 Result<Int4Linear> prepare_int4_linear(Backend& backend, DeviceArena& arena,

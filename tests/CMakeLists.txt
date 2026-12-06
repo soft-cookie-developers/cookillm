@@ -14,12 +14,13 @@ add_library(cookillm_test_support STATIC
   support/npy.cpp
   support/host_env.cpp
   support/compare.cpp
-  support/linear_refs.cpp)
+  support/refs.cpp
+  support/checkpoint_view.cpp)
 target_include_directories(cookillm_test_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(cookillm_test_support
   PRIVATE COOKILLM_HOST_ENV_PATH="${PROJECT_SOURCE_DIR}/host.env")
 target_link_libraries(cookillm_test_support
-  PUBLIC GTest::gtest cookillm_core
+  PUBLIC GTest::gtest cookillm_core cookillm_io
   PRIVATE cookillm_warnings)
 
 add_executable(cookillm_core_tests
@@ -47,6 +48,10 @@ add_executable(cookillm_kernel_tests
   kernels/dequant_test.cpp
   kernels/linear_test.cpp
   kernels/marlin_scale_layout_test.cpp
+  kernels/embedding_test.cpp
+  kernels/norm_test.cpp
+  kernels/rope_test.cpp
+  kernels/elementwise_test.cpp
   model/weights_test.cpp
   io/safetensors_writer.cpp)
 target_include_directories(cookillm_kernel_tests PRIVATE core io)
@@ -58,7 +63,8 @@ gtest_discover_tests(cookillm_kernel_tests)
 # settings or reference files.
 add_executable(cookillm_reference_tests
   reference/dequant_reference_test.cpp
-  reference/int4_linear_reference_test.cpp)
+  reference/int4_linear_reference_test.cpp
+  reference/layer_ops_reference_test.cpp)
 target_link_libraries(cookillm_reference_tests
   PRIVATE cookillm_kernels cookillm_model cookillm_test_support GTest::gtest_main cookillm_warnings)
 gtest_discover_tests(cookillm_reference_tests)
@@ -71,7 +77,8 @@ if(COOKILLM_GPU_TESTS)
   endif()
   add_executable(cookillm_gpu_tests
     gpu/cuda_backend_test.cpp
-    gpu/int4_linear_gpu_test.cpp)
+    gpu/int4_linear_gpu_test.cpp
+    gpu/layer_ops_gpu_test.cpp)
   target_link_libraries(cookillm_gpu_tests
     PRIVATE cookillm_kernels cookillm_model cookillm_test_support GTest::gtest_main
             cookillm_warnings)

@@ -1,4 +1,4 @@
-#include "support/linear_refs.hpp"
+#include "support/refs.hpp"
 
 #include "core/half.hpp"
 #include "support/host_env.hpp"
@@ -25,12 +25,23 @@ Result<NpyF32> read_ref(const std::string& path) {
 
 } // namespace
 
-Result<LinearRefs> load_linear_refs(const std::string& layer) {
-  LinearRefs refs;
-  refs.model_dir = host_env("COOKILLM_MODEL_DIR");
-  if (refs.model_dir.empty()) {
+Result<std::string> model_dir() {
+  const std::string dir = host_env("COOKILLM_MODEL_DIR");
+  if (dir.empty()) {
     return Status(StatusCode::kNotFound, "COOKILLM_MODEL_DIR not set in host.env");
   }
+  return dir;
+}
+
+Result<NpyF32> load_ref(const std::string& relative) {
+  std::string dir;
+  COOKILLM_ASSIGN_OR_RETURN(dir, ref_dir());
+  return read_ref(dir + "/" + relative);
+}
+
+Result<LinearRefs> load_linear_refs(const std::string& layer) {
+  LinearRefs refs;
+  COOKILLM_ASSIGN_OR_RETURN(refs.model_dir, model_dir());
   std::string dir;
   COOKILLM_ASSIGN_OR_RETURN(dir, ref_dir());
   COOKILLM_ASSIGN_OR_RETURN(refs.x, read_ref(dir + "/int4_linear/" + layer + ".x.npy"));
@@ -51,6 +62,22 @@ std::vector<std::uint16_t> bf16_rows(const NpyF32& x, std::int64_t rows) {
     bits[i] = float_to_bf16_bits(x.values[i]);
   }
   return bits;
+}
+
+std::vector<std::uint16_t> bf16_values(const NpyF32& x) {
+  std::vector<std::uint16_t> bits(x.values.size());
+  for (std::size_t i = 0; i < bits.size(); ++i) {
+    bits[i] = float_to_bf16_bits(x.values[i]);
+  }
+  return bits;
+}
+
+std::vector<std::int32_t> int32_values(const NpyF32& x) {
+  std::vector<std::int32_t> values(x.values.size());
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    values[i] = static_cast<std::int32_t>(x.values[i]);
+  }
+  return values;
 }
 
 std::vector<float> to_float(std::span<const std::uint16_t> bits) {
