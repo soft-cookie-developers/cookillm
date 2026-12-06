@@ -7,8 +7,8 @@
 # Every other test runs with API errors reported.
 #
 # usage: tools/gpu/memcheck.sh [build/gpu] [filter]
-#   filter  a gtest filter of tests to check, '*' by default. The CudaApiErrors pass runs whether
-#           or not the filter names it.
+#   filter  a gtest filter of tests to check, '*' by default, which may hold its own negative
+#           patterns. The CudaApiErrors pass runs whether or not the filter names it.
 # COMPUTE_SANITIZER names the binary when it is not on PATH, for example
 # /opt/cuda/bin/compute-sanitizer.
 set -euo pipefail
@@ -29,9 +29,16 @@ if ! "$tests" --gtest_list_tests --gtest_filter="$expected_errors" | grep -q '^ 
   exit 2
 fi
 
-echo "== memcheck: $filter, except $expected_errors"
+# A gtest filter has one '-', after which the negative patterns are joined by ':'.
+if [[ $filter == *-* ]]; then
+  first_pass="$filter:$expected_errors"
+else
+  first_pass="$filter-$expected_errors"
+fi
+
+echo "== memcheck: $first_pass"
 "$sanitizer" --tool memcheck --error-exitcode 1 \
-  "$tests" --gtest_filter="$filter-$expected_errors"
+  "$tests" --gtest_filter="$first_pass"
 
 echo "== memcheck: $expected_errors, API error reports off"
 "$sanitizer" --tool memcheck --error-exitcode 1 --report-api-errors no \
