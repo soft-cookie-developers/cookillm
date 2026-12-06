@@ -13,6 +13,13 @@ namespace cookillm {
 Status silu_mul(Backend& backend, const TensorView& out, const TensorView& gate,
                 const TensorView& up);
 
+// out = bf16(x * bf16(sigmoid(gate))), the attention output gate as the model code computes it:
+// torch.sigmoid on the bf16 gate rounds to bf16, and the product of two bf16 tensors rounds again.
+// out and x are contiguous BF16 [rows, cols]; gate's rows may be spaced apart, as the gate half of
+// each head in q_proj's output is. out may be the same memory as x.
+Status sigmoid_gate_mul(Backend& backend, const TensorView& out, const TensorView& x,
+                        const TensorView& gate);
+
 // out = bf16(a + b) for contiguous BF16 tensors of one shape; out may be the same memory as a or b.
 Status add(Backend& backend, const TensorView& out, const TensorView& a, const TensorView& b);
 

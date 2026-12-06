@@ -68,6 +68,33 @@ Status silu_mul(Backend& backend, const TensorView& out, const TensorView& gate,
   return unsupported(kName, backend);
 }
 
+Status sigmoid_gate_mul(Backend& backend, const TensorView& out, const TensorView& x,
+                        const TensorView& gate) {
+  constexpr const char* kName = "sigmoid_gate_mul";
+  COOKILLM_RETURN_IF_ERROR(check_operand(backend, out, kName, "out"));
+  COOKILLM_RETURN_IF_ERROR(check_operand(backend, x, kName, "x"));
+  if (out.rank() != 2) {
+    return invalid(kName, "out has shape " + out.shape().to_string() + ", expected rank 2");
+  }
+  COOKILLM_RETURN_IF_ERROR(check_shape(x, out.shape(), kName, "x"));
+  COOKILLM_RETURN_IF_ERROR(kernel_checks::check_rows(backend, gate, kName, "gate", DType::kBF16));
+  COOKILLM_RETURN_IF_ERROR(check_shape(gate, out.shape(), kName, "gate"));
+  switch (backend.device()) {
+  case Device::kHost:
+    host::sigmoid_gate_mul(out, x, gate);
+    return Status::ok();
+  case Device::kCuda:
+#if COOKILLM_WITH_CUDA
+    return cuda::sigmoid_gate_mul(static_cast<CudaBackend&>(backend), out, x, gate);
+#else
+    break;
+#endif
+  case Device::kMetal:
+    break;
+  }
+  return unsupported(kName, backend);
+}
+
 Status add(Backend& backend, const TensorView& out, const TensorView& a, const TensorView& b) {
   constexpr const char* kName = "add";
   COOKILLM_RETURN_IF_ERROR(check_operands(backend, out, a, b, kName, "a", "b"));
