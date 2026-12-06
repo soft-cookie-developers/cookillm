@@ -10,6 +10,7 @@
 #include "support/host_env.hpp"
 #include "support/npy.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -39,6 +40,13 @@ TEST(CudaBackend, RoundTripsBytesThroughAnArena) {
   ASSERT_TRUE(backend.copy_to_device(device, source.data(), source.size()).is_ok());
   ASSERT_TRUE(backend.copy_to_host(back.data(), device, back.size()).is_ok());
   ASSERT_TRUE(backend.synchronize().is_ok());
+  EXPECT_EQ(back, source);
+
+  // Zeroing a range in the middle leaves the bytes around it.
+  ASSERT_TRUE(backend.fill_zero(static_cast<std::uint8_t*>(device) + 10, 1000).is_ok());
+  ASSERT_TRUE(backend.copy_to_host(back.data(), device, back.size()).is_ok());
+  ASSERT_TRUE(backend.synchronize().is_ok());
+  std::fill(source.begin() + 10, source.begin() + 1010, std::uint8_t{0});
   EXPECT_EQ(back, source);
 }
 

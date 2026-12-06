@@ -26,6 +26,10 @@ public:
     std::memcpy(dst, src, bytes);
     return Status::ok();
   }
+  Status fill_zero(void* dst, std::size_t bytes) override {
+    std::memset(dst, 0, bytes);
+    return Status::ok();
+  }
 
 private:
   HostAllocator allocator_;
