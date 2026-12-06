@@ -40,14 +40,14 @@ struct ModelLoadOptions {
   std::function<void(int loaded, int total)> on_layer;
 };
 
-// The bytes of a `weights` arena that holds the model load_model() loads with `options`, and of the
-// `staging` arena it passes tensors through.
+// The bytes of a `weights` arena that holds the model load_model() loads on `backend` with
+// `options`, and of the `staging` arena it passes tensors through.
 struct ModelMemory {
   std::size_t weights = 0;
   std::size_t staging = 0;
 };
-Result<ModelMemory> model_memory(const ShardedCheckpoint& checkpoint, const TextConfig& config,
-                                 const ModelLoadOptions& options);
+Result<ModelMemory> model_memory(const Backend& backend, const ShardedCheckpoint& checkpoint,
+                                 const TextConfig& config, const ModelLoadOptions& options);
 
 Result<Model> load_model(Backend& backend, DeviceArena& weights, DeviceArena& staging,
                          const ShardedCheckpoint& checkpoint, const TextConfig& config,

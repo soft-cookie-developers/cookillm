@@ -1,6 +1,8 @@
 #include "kernels/linear.hpp"
 
 #include "cookillm/config.hpp"
+#include "core/allocator.hpp"
+#include "core/host_backend.hpp"
 #include "kernels/checks.hpp"
 #include "kernels/host/int4_linear.hpp"
 
@@ -30,7 +32,46 @@ Result<TensorView> copy_into(Backend& backend, DeviceArena& arena, const TensorV
   return TensorView::contiguous(data, view.dtype(), view.shape(), backend.device());
 }
 
+std::size_t aligned(std::size_t bytes) {
+  return (bytes + kAllocationAlignment - 1) / kAllocationAlignment * kAllocationAlignment;
+}
+
+bool host_dequantizes(const Backend& backend) {
+  return backend.device() == Device::kHost &&
+         static_cast<const HostBackend&>(backend).options().dequantize_int4;
+}
+
+// The host's dequantized layout: BF16 [out, in] from `arena`, written from the packed weights.
+Result<TensorView> dequantize_into(Backend& backend, DeviceArena& arena, const TensorView& packed,
+                                   const TensorView& scales, std::int64_t out_features,
+                                   std::int64_t in_features, int group_size) {
+  const DeviceArena::Mark start = arena.mark();
+  void* data = nullptr;
+  COOKILLM_ASSIGN_OR_RETURN(
+      data, arena.allocate(static_cast<std::size_t>(out_features * in_features) * 2));
+  Result<TensorView> weight = TensorView::contiguous(
+      data, DType::kBF16, Dims({out_features, in_features}), backend.device());
+  if (!weight.is_ok()) {
+    COOKILLM_RETURN_IF_ERROR(arena.release_to(start));
+    return weight.status();
+  }
+  host::dequantize_int4_linear(weight.value(), packed, scales, group_size);
+  return weight;
+}
+
 } // namespace
+
+std::size_t int4_linear_weight_bytes(const Backend& backend, std::int64_t out_features,
+                                     std::int64_t in_features, int group_size) {
+  const auto weights = static_cast<std::size_t>(out_features * in_features);
+  if (host_dequantizes(backend)) {
+    return aligned(weights * 2);
+  }
+  // The packed layouts hold half a byte per weight and a 2-byte scale per group, on every
+  // backend.
+  const std::size_t scales = weights / static_cast<std::size_t>(group_size) * 2;
+  return aligned(weights / 2) + aligned(scales);
+}
 
 Result<Int4Linear> prepare_int4_linear(Backend& backend, DeviceArena& arena,
                                        const TensorView& packed, const TensorView& scales,
@@ -58,6 +99,16 @@ Result<Int4Linear> prepare_int4_linear(Backend& backend, DeviceArena& arena,
 
   switch (backend.device()) {
   case Device::kHost: {
+    if (host_dequantizes(backend)) {
+      Int4Linear weights;
+      COOKILLM_ASSIGN_OR_RETURN(
+          weights.weight,
+          dequantize_into(backend, arena, packed, scales, out_features, in_features, group_size));
+      weights.in_features = in_features;
+      weights.out_features = out_features;
+      weights.group_size = group_size;
+      return weights;
+    }
     // The host multiplies the checkpoint layout as it is. It is copied, so that on every backend
     // the inputs may be released once preparation has run.
     const DeviceArena::Mark start = arena.mark();

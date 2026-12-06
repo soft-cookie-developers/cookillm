@@ -45,6 +45,7 @@
       "inherits": "cuda",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_CXX_FLAGS_DEBUG": "-g -O1",
         "COOKILLM_SANITIZE": "ON"
       }
     },

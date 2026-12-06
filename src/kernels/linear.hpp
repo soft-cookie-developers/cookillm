@@ -8,6 +8,7 @@
 #include "core/status.hpp"
 #include "core/tensor_view.hpp"
 
+#include <cstddef>
 #include <cstdint>
 
 namespace cookillm {
@@ -16,6 +17,8 @@ namespace cookillm {
 // that backend's layout:
 //
 //   host  as in the checkpoint: weight I32 [out, in / 8], scales F16 [out, in / group_size]
+//         or, when HostBackendOptions::dequantize_int4 is set, the weights Marlin multiplies
+//         with: weight BF16 [out, in], scales empty
 //   cuda  Marlin's tile layout: weight I32 [in / 16, out * 2], scales BF16 [in / group_size, out]
 struct Int4Linear {
   TensorView weight;
@@ -36,6 +39,12 @@ struct Int4Linear {
 Result<Int4Linear> prepare_int4_linear(Backend& backend, DeviceArena& arena,
                                        const TensorView& packed, const TensorView& scales,
                                        int group_size);
+
+// Arena capacity the prepared weights of an out x in layer need on `backend`: each allocation
+// rounded up to kAllocationAlignment, so an arena of this many free bytes always fits them.
+// Temporary memory prepare uses is not included.
+std::size_t int4_linear_weight_bytes(const Backend& backend, std::int64_t out_features,
+                                     std::int64_t in_features, int group_size);
 
 // out (BF16 [rows, out]) = in (BF16 [rows, in]) times the weights transposed. Each weight is
 // q * scale with the scale rounded to bf16 and the product rounded to bf16, the values Marlin

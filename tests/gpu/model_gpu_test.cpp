@@ -47,7 +47,8 @@ Result<Loaded*> load(int layers) {
   const ModelConfig config = load_model_config(dir.value()).value();
   ModelLoadOptions options;
   options.layers = layers;
-  const ModelMemory memory = model_memory(checkpoint, config.text, options).value();
+  const ModelMemory memory =
+      model_memory(loaded->backend, checkpoint, config.text, options).value();
   loaded->weights = DeviceArena::create(loaded->backend.allocator(), memory.weights).value();
   {
     DeviceArena staging = DeviceArena::create(loaded->backend.allocator(), memory.staging).value();

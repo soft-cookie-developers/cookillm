@@ -12,7 +12,7 @@ cmake --build --preset release
 ctest --preset release
 ```
 
-Presets: `release`, `debug`, `asan` (AddressSanitizer and UndefinedBehaviorSanitizer on host code).
+Presets: `release`, `debug`, `asan` (AddressSanitizer and UndefinedBehaviorSanitizer on host code, built at -O1).
 
 Tests that read the real checkpoint need its location. Copy `host.env.example` to `host.env`
 and set `COOKILLM_MODEL_DIR`. Without it those tests are skipped.

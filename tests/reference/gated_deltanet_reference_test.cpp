@@ -27,8 +27,10 @@ constexpr const char* kLayer = "model.language_model.layers.0.linear_attn";
 constexpr int kProjectedTokens = 16;
 
 struct Layer {
-  HostBackend backend;
-  DeviceArena weights = DeviceArena::create(backend.allocator(), std::size_t{128} << 20).value();
+  // The int4 projections are dequantized once, since every test multiplies with them many times.
+  HostBackend backend{HostBackendOptions{.dequantize_int4 = true}};
+  // Layer 0's Gated DeltaNet takes 221 MiB with its int4 weights dequantized to bf16.
+  DeviceArena weights = DeviceArena::create(backend.allocator(), std::size_t{256} << 20).value();
   DeviceArena staging = DeviceArena::create(backend.allocator(), std::size_t{48} << 20).value();
   DeviceArena state = DeviceArena::create(backend.allocator(), std::size_t{16} << 20).value();
   DeviceArena scratch = DeviceArena::create(backend.allocator(), std::size_t{64} << 20).value();

@@ -2,6 +2,7 @@
 
 #include "core/allocator.hpp"
 #include "kernels/embedding.hpp"
+#include "kernels/linear.hpp"
 #include "kernels/norm.hpp"
 #include "model/weights.hpp"
 
@@ -46,17 +47,18 @@ Result<TensorView> scratch_bf16(Backend& backend, DeviceArena& scratch, Dims sha
 
 } // namespace
 
-Result<ModelMemory> model_memory(const ShardedCheckpoint& checkpoint, const TextConfig& config,
-                                 const ModelLoadOptions& options) {
+Result<ModelMemory> model_memory(const Backend& backend, const ShardedCheckpoint& checkpoint,
+                                 const TextConfig& config, const ModelLoadOptions& options) {
   int layers = 0;
   COOKILLM_ASSIGN_OR_RETURN(layers, layer_count(config, options));
   std::vector<std::string> prefixes = {kEmbed, kNorm, std::string(kLmHead) + "."};
   for (int i = 0; i < layers; ++i) {
     prefixes.push_back(decoder_layer_prefix(i) + ".");
   }
-  // Every tensor the model keeps takes its own bytes in every backend's layout. The staging arena
-  // holds one int4 linear's packed weights and scales at a time, and while one is prepared on the
-  // GPU the weights arena briefly holds a second copy of its packed weights.
+  // Every tensor the model keeps takes its own bytes, except that an int4 linear's packed weights
+  // and scales take what the backend's prepared layout needs. The staging arena holds one int4
+  // linear's packed weights and scales at a time, and while one is prepared on the GPU the weights
+  // arena briefly holds a second copy of its packed weights.
   ModelMemory memory;
   std::size_t largest_packed = 0;
   for (const CheckpointTensor& tensor : checkpoint.tensors()) {
@@ -68,18 +70,28 @@ Result<ModelMemory> model_memory(const ShardedCheckpoint& checkpoint, const Text
                      [&](const std::string& p) { return starts_with(name, p); })) {
       continue;
     }
-    const std::size_t bytes = aligned(tensor.info->nbytes());
-    memory.weights += bytes;
-    const bool int4_part = !starts_with(name, kEmbed) && !starts_with(name, kLmHead) &&
-                           (name.find(".weight_packed") != std::string::npos ||
-                            name.find(".weight_scale") != std::string::npos);
-    if (int4_part && name.find(".weight_packed") != std::string::npos) {
-      largest_packed = std::max(largest_packed, bytes);
-      const std::string scale = name.substr(0, name.size() - 7) + "_scale";
-      const CheckpointTensor scales = checkpoint.find(scale);
-      const std::size_t scale_bytes = scales.info == nullptr ? 0 : aligned(scales.info->nbytes());
-      memory.staging = std::max(memory.staging, bytes + scale_bytes);
+    const bool int8_part = starts_with(name, kEmbed) || starts_with(name, kLmHead);
+    const bool packed = name.find(".weight_packed") != std::string::npos;
+    if (!int8_part && name.find(".weight_scale") != std::string::npos) {
+      continue; // counted with its packed weights
     }
+    const std::size_t bytes = aligned(tensor.info->nbytes());
+    if (int8_part || !packed) {
+      memory.weights += bytes;
+      continue;
+    }
+    const std::string scale_name = name.substr(0, name.size() - 7) + "_scale";
+    const CheckpointTensor scales = checkpoint.find(scale_name);
+    if (scales.info == nullptr || tensor.info->shape.rank() != 2 ||
+        scales.info->shape.rank() != 2 || scales.info->shape[1] == 0) {
+      return invalid(name + " has no matching " + scale_name);
+    }
+    const std::int64_t out_features = tensor.info->shape[0];
+    const std::int64_t in_features = tensor.info->shape[1] * 8;
+    const auto group_size = static_cast<int>(in_features / scales.info->shape[1]);
+    memory.weights += int4_linear_weight_bytes(backend, out_features, in_features, group_size);
+    largest_packed = std::max(largest_packed, bytes);
+    memory.staging = std::max(memory.staging, bytes + aligned(scales.info->nbytes()));
   }
   memory.weights += largest_packed;
   return memory;
