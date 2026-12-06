@@ -62,6 +62,28 @@ Status rms_norm(Backend& backend, const TensorView& out, const TensorView& in,
   return unsupported(kName, backend);
 }
 
+Status add_rms_norm(Backend& backend, const TensorView& out, const TensorView& residual,
+                    const TensorView& in, const TensorView& weight, float eps) {
+  constexpr const char* kName = "add_rms_norm";
+  COOKILLM_RETURN_IF_ERROR(check_norm(backend, out, in, weight, eps, kName));
+  COOKILLM_RETURN_IF_ERROR(check_matrix(backend, residual, kName, "residual", DType::kBF16));
+  COOKILLM_RETURN_IF_ERROR(check_shape(residual, in.shape(), kName, "residual"));
+  switch (backend.device()) {
+  case Device::kHost:
+    host::add_rms_norm(out, residual, in, weight, eps);
+    return Status::ok();
+  case Device::kCuda:
+#if COOKILLM_WITH_CUDA
+    return cuda::add_rms_norm(static_cast<CudaBackend&>(backend), out, residual, in, weight, eps);
+#else
+    break;
+#endif
+  case Device::kMetal:
+    break;
+  }
+  return unsupported(kName, backend);
+}
+
 Status rms_norm_gated(Backend& backend, const TensorView& out, const TensorView& in,
                       const TensorView& gate, const TensorView& weight, float eps) {
   constexpr const char* kName = "rms_norm_gated";

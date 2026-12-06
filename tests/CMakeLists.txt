@@ -21,12 +21,14 @@ add_library(cookillm_test_support STATIC
   support/attention_bounds.cpp
   support/error_bounds.cpp
   support/deltanet_run.cpp
-  support/deltanet_bounds.cpp)
+  support/deltanet_bounds.cpp
+  support/model_run.cpp
+  support/model_checks.cpp)
 target_include_directories(cookillm_test_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(cookillm_test_support
   PRIVATE COOKILLM_HOST_ENV_PATH="${PROJECT_SOURCE_DIR}/host.env")
 target_link_libraries(cookillm_test_support
-  PUBLIC GTest::gtest cookillm_core cookillm_io cookillm_model
+  PUBLIC GTest::gtest cookillm_core cookillm_io cookillm_model cookillm_runtime
   PRIVATE cookillm_warnings)
 
 add_executable(cookillm_core_tests
@@ -45,7 +47,8 @@ add_executable(cookillm_io_tests
   io/safetensors_writer.cpp
   io/safetensors_test.cpp
   io/checkpoint_test.cpp
-  io/model_config_test.cpp)
+  io/model_config_test.cpp
+  io/generation_config_test.cpp)
 target_link_libraries(cookillm_io_tests
   PRIVATE cookillm_io cookillm_test_support GTest::gtest_main cookillm_warnings)
 gtest_discover_tests(cookillm_io_tests)
@@ -60,12 +63,20 @@ add_executable(cookillm_kernel_tests
   kernels/elementwise_test.cpp
   kernels/attention_test.cpp
   kernels/gated_delta_test.cpp
+  kernels/int8_linear_test.cpp
   model/weights_test.cpp
   io/safetensors_writer.cpp)
 target_include_directories(cookillm_kernel_tests PRIVATE core io)
 target_link_libraries(cookillm_kernel_tests
   PRIVATE cookillm_kernels cookillm_model cookillm_test_support GTest::gtest_main cookillm_warnings)
 gtest_discover_tests(cookillm_kernel_tests)
+
+add_executable(cookillm_runtime_tests
+  runtime/sampler_test.cpp
+  runtime/sequences_test.cpp)
+target_link_libraries(cookillm_runtime_tests
+  PRIVATE cookillm_runtime GTest::gtest_main cookillm_warnings)
+gtest_discover_tests(cookillm_runtime_tests)
 
 # Host kernels against references from tools/ref on real checkpoint rows. Skips without host.env
 # settings or reference files.
@@ -74,7 +85,8 @@ add_executable(cookillm_reference_tests
   reference/int4_linear_reference_test.cpp
   reference/layer_ops_reference_test.cpp
   reference/full_attention_reference_test.cpp
-  reference/gated_deltanet_reference_test.cpp)
+  reference/gated_deltanet_reference_test.cpp
+  reference/model_reference_test.cpp)
 target_link_libraries(cookillm_reference_tests
   PRIVATE cookillm_kernels cookillm_model cookillm_test_support GTest::gtest_main cookillm_warnings)
 gtest_discover_tests(cookillm_reference_tests)
@@ -90,7 +102,8 @@ if(COOKILLM_GPU_TESTS)
     gpu/int4_linear_gpu_test.cpp
     gpu/layer_ops_gpu_test.cpp
     gpu/full_attention_gpu_test.cpp
-    gpu/gated_deltanet_gpu_test.cpp)
+    gpu/gated_deltanet_gpu_test.cpp
+    gpu/model_gpu_test.cpp)
   target_link_libraries(cookillm_gpu_tests
     PRIVATE cookillm_kernels cookillm_model cookillm_test_support GTest::gtest_main
             cookillm_warnings)
