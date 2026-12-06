@@ -17,6 +17,7 @@ using kernel_checks::check_matrix;
 using kernel_checks::check_rows;
 using kernel_checks::check_shape;
 using kernel_checks::invalid;
+using kernel_checks::unsupported;
 
 namespace {
 
@@ -37,11 +38,6 @@ Status check_norm(Backend& backend, const TensorView& out, const TensorView& in,
   }
   COOKILLM_RETURN_IF_ERROR(check_shape(in, Dims({in.shape()[0], dim}), kernel, "in"));
   return check_shape(out, in.shape(), kernel, "out");
-}
-
-Status unsupported(const char* kernel, const Backend& backend) {
-  return invalid(kernel, "no implementation for " + std::string(device_name(backend.device())) +
-                             " in this build");
 }
 
 } // namespace

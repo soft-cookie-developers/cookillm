@@ -15,26 +15,11 @@
 namespace cookillm {
 
 using kernel_checks::check_shape;
+using kernel_checks::check_tensor;
 using kernel_checks::invalid;
+using kernel_checks::unsupported;
 
 namespace {
-
-Status check_tensor(const Backend& backend, const TensorView& view, const char* kernel,
-                    const char* name, DType dtype, int rank) {
-  COOKILLM_RETURN_IF_ERROR(require_device(backend, view, name));
-  if (view.dtype() != dtype) {
-    return invalid(kernel, std::string(name) + " is " + std::string(dtype_name(view.dtype())) +
-                               ", expected " + std::string(dtype_name(dtype)));
-  }
-  if (view.rank() != rank) {
-    return invalid(kernel, std::string(name) + " has shape " + view.shape().to_string() +
-                               ", expected rank " + std::to_string(rank));
-  }
-  if (!view.is_contiguous()) {
-    return invalid(kernel, std::string(name) + " is not contiguous");
-  }
-  return Status::ok();
-}
 
 // k_cache and v_cache: BF16 [blocks, block_size, kv_heads, head_dim] of one shape.
 Status check_cache(const Backend& backend, const TensorView& k_cache, const TensorView& v_cache,
@@ -42,11 +27,6 @@ Status check_cache(const Backend& backend, const TensorView& k_cache, const Tens
   COOKILLM_RETURN_IF_ERROR(check_tensor(backend, k_cache, kernel, "k_cache", DType::kBF16, 4));
   COOKILLM_RETURN_IF_ERROR(check_tensor(backend, v_cache, kernel, "v_cache", DType::kBF16, 4));
   return check_shape(v_cache, k_cache.shape(), kernel, "v_cache");
-}
-
-Status unsupported(const char* kernel, const Backend& backend) {
-  return invalid(kernel, "no implementation for " + std::string(device_name(backend.device())) +
-                             " in this build");
 }
 
 } // namespace

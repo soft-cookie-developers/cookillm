@@ -23,6 +23,13 @@ Status check_matrix(const Backend& backend, const TensorView& view, const char* 
 Status check_rows(const Backend& backend, const TensorView& view, const char* kernel,
                   const char* name, DType dtype);
 
+// Ok when `view` is on the backend's device, has `dtype` and `rank` and is contiguous.
+Status check_tensor(const Backend& backend, const TensorView& view, const char* kernel,
+                    const char* name, DType dtype, int rank);
+
+// kInvalidArgument for a kernel with no implementation for the backend's device in this build.
+Status unsupported(const char* kernel, const Backend& backend);
+
 // Ok when `view` has exactly `expected` as its shape.
 Status check_shape(const TensorView& view, const Dims& expected, const char* kernel,
                    const char* name);

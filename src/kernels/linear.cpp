@@ -17,6 +17,7 @@ namespace cookillm {
 using kernel_checks::check_matrix;
 using kernel_checks::check_shape;
 using kernel_checks::invalid;
+using kernel_checks::unsupported;
 
 namespace {
 
@@ -27,11 +28,6 @@ Result<TensorView> copy_into(Backend& backend, DeviceArena& arena, const TensorV
   COOKILLM_RETURN_IF_ERROR(
       backend.copy_to_device(data, view.data(), static_cast<std::size_t>(view.nbytes())));
   return TensorView::contiguous(data, view.dtype(), view.shape(), backend.device());
-}
-
-Status unsupported(const char* kernel, const Backend& backend) {
-  return invalid(kernel, "no implementation for " + std::string(device_name(backend.device())) +
-                             " in this build");
 }
 
 } // namespace
