@@ -52,13 +52,17 @@ add_library(cookillm_kernels STATIC
   kernels/rope.cpp
   kernels/elementwise.cpp
   kernels/attention.cpp
+  kernels/dense_linear.cpp
+  kernels/gated_delta.cpp
   kernels/host/dequant_int4.cpp
   kernels/host/int4_linear.cpp
   kernels/host/embedding.cpp
   kernels/host/norm.cpp
   kernels/host/rope.cpp
   kernels/host/elementwise.cpp
-  kernels/host/attention.cpp)
+  kernels/host/attention.cpp
+  kernels/host/dense_linear.cpp
+  kernels/host/gated_delta.cpp)
 target_link_libraries(cookillm_kernels PUBLIC cookillm_core PRIVATE cookillm_warnings)
 if(COOKILLM_ENABLE_CUDA)
   target_sources(cookillm_kernels PRIVATE
@@ -69,6 +73,8 @@ if(COOKILLM_ENABLE_CUDA)
     kernels/cuda/rope.cu
     kernels/cuda/elementwise.cu
     kernels/cuda/attention.cu
+    kernels/cuda/dense_linear.cu
+    kernels/cuda/gated_delta.cu
     kernels/cuda/marlin/marlin_gemm.cu
     kernels/cuda/marlin/marlin_repack.cu
     kernels/cuda/marlin/marlin_kernels_m1.cu
@@ -82,7 +88,8 @@ endif()
 add_library(cookillm_model STATIC
   model/weights.cpp
   model/mlp.cpp
-  model/full_attention.cpp)
+  model/full_attention.cpp
+  model/gated_deltanet.cpp)
 target_link_libraries(cookillm_model
   PUBLIC cookillm_core cookillm_io cookillm_kernels
   PRIVATE cookillm_warnings)
