@@ -14,5 +14,9 @@ GoogleTest (used only to build the tests; taken from the system or fetched by CM
 Copyright 2008 Google Inc.
 Licensed under the BSD 3-Clause License.
 
-Sections for Marlin (IST-DASLab, Apache License 2.0, as carried in vLLM) and any other vendored
-vLLM code will be added here when that code is vendored.
+Marlin mixed-precision GEMM, as carried in vLLM v0.28.0 (third_party/marlin, and adapted code in
+src/kernels/cuda/marlin)
+Copyright (C) 2024 Elias Frantar (https://github.com/IST-DASLab/marlin), modified by Neural Magic
+Copyright contributors to the vLLM project (https://github.com/vllm-project/vllm)
+Licensed under the Apache License, Version 2.0 (see third_party/marlin/LICENSE).
+Files taken unmodified and files adapted are listed in third_party/marlin/README.md.

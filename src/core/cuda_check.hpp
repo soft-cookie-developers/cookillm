@@ -9,7 +9,7 @@
 namespace cookillm {
 
 // Ok for cudaSuccess, otherwise a kCudaError Status naming the call, the CUDA error and where it
-// happened.
+// happened. A failure is reported once: the runtime's record of it as the last error is cleared.
 Status cuda_status(cudaError_t error, const char* expression, const char* file, int line);
 
 } // namespace cookillm
