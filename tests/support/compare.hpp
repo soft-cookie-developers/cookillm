@@ -25,6 +25,12 @@ struct CloseStats {
   std::string to_string() const;
 };
 
+// One named check of a layer stage.
+struct StageCheck {
+  std::string stage;
+  CloseStats stats;
+};
+
 // Each element must satisfy |got - want| <= bounds[i], for bounds worked out from how the error of
 // earlier stages carries into this one.
 CloseStats compare_within(std::span<const float> got, std::span<const float> want,

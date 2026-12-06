@@ -39,4 +39,8 @@ private:
   std::vector<std::int32_t> tables_; // [seqs, max_blocks]
 };
 
+// A decode schedule: each step a batch of (sequence, token) entries, every sequence's tokens in
+// order.
+using DecodeSteps = std::vector<std::vector<DecodePlan::Entry>>;
+
 } // namespace cookillm::testing

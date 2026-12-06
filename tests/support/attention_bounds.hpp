@@ -33,11 +33,6 @@ Result<AttentionLayerFacts> load_attention_facts(const ShardedCheckpoint& checkp
                                                  const std::string& layer,
                                                  const FullAttention& attention);
 
-struct StageCheck {
-  std::string stage;
-  CloseStats stats;
-};
-
 // Checks one sequence of run_attention_chain against the reference, for as many tokens as the
 // rows hold:
 //   v, gate   the projections, one bf16 step plus the int4_linear slack

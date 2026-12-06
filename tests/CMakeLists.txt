@@ -18,7 +18,10 @@ add_library(cookillm_test_support STATIC
   support/checkpoint_view.cpp
   support/decode_plan.cpp
   support/attention_run.cpp
-  support/attention_bounds.cpp)
+  support/attention_bounds.cpp
+  support/error_bounds.cpp
+  support/deltanet_run.cpp
+  support/deltanet_bounds.cpp)
 target_include_directories(cookillm_test_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(cookillm_test_support
   PRIVATE COOKILLM_HOST_ENV_PATH="${PROJECT_SOURCE_DIR}/host.env")
@@ -56,6 +59,7 @@ add_executable(cookillm_kernel_tests
   kernels/rope_test.cpp
   kernels/elementwise_test.cpp
   kernels/attention_test.cpp
+  kernels/gated_delta_test.cpp
   model/weights_test.cpp
   io/safetensors_writer.cpp)
 target_include_directories(cookillm_kernel_tests PRIVATE core io)
@@ -69,7 +73,8 @@ add_executable(cookillm_reference_tests
   reference/dequant_reference_test.cpp
   reference/int4_linear_reference_test.cpp
   reference/layer_ops_reference_test.cpp
-  reference/full_attention_reference_test.cpp)
+  reference/full_attention_reference_test.cpp
+  reference/gated_deltanet_reference_test.cpp)
 target_link_libraries(cookillm_reference_tests
   PRIVATE cookillm_kernels cookillm_model cookillm_test_support GTest::gtest_main cookillm_warnings)
 gtest_discover_tests(cookillm_reference_tests)
@@ -84,7 +89,8 @@ if(COOKILLM_GPU_TESTS)
     gpu/cuda_backend_test.cpp
     gpu/int4_linear_gpu_test.cpp
     gpu/layer_ops_gpu_test.cpp
-    gpu/full_attention_gpu_test.cpp)
+    gpu/full_attention_gpu_test.cpp
+    gpu/gated_deltanet_gpu_test.cpp)
   target_link_libraries(cookillm_gpu_tests
     PRIVATE cookillm_kernels cookillm_model cookillm_test_support GTest::gtest_main
             cookillm_warnings)

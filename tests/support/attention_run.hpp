@@ -45,9 +45,7 @@ struct AttentionRows {
   std::vector<float> out;   // [tokens, hidden]
 };
 
-// A decode schedule: each step a batch of (sequence, token) entries, every sequence's tokens in
-// order. Token t of every sequence has the reference's row t as input.
-using DecodeSteps = std::vector<std::vector<DecodePlan::Entry>>;
+// In every run, token t of every sequence has the reference's row t as input.
 
 // full_attention_decode through the schedule; fills out only.
 Result<std::vector<AttentionRows>>

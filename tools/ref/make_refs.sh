@@ -33,3 +33,5 @@ done
 "$COOKILLM_REF_PYTHON" -I "$here/ffn_block.py" "$COOKILLM_MODEL_DIR" 64 "$COOKILLM_REF_DIR/ffn_block"
 "$COOKILLM_REF_PYTHON" -I "$here/full_attention.py" "$COOKILLM_MODEL_DIR" \
   model.language_model.layers.3.self_attn 40 "$COOKILLM_REF_DIR/full_attention"
+"$COOKILLM_REF_PYTHON" -I "$here/gated_deltanet.py" "$COOKILLM_MODEL_DIR" \
+  model.language_model.layers.0.linear_attn 256 "$COOKILLM_REF_DIR/gated_deltanet"
