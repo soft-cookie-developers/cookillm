@@ -123,7 +123,7 @@ struct NormCase {
 
 class NormGpu : public LayerOpsGpu, public ::testing::WithParamInterface<NormCase> {};
 
-TEST_P(NormGpu, MatchesTransformers) {
+TEST_P(NormGpu, MatchesTheReference) {
   const std::string layer = std::string(kPrefix) + GetParam().layer;
   COOKILLM_REF_OR_SKIP(x_ref, "norms/" + layer + ".x.npy");
   COOKILLM_REF_OR_SKIP(y_ref, "norms/" + layer + ".y.npy");

@@ -10,10 +10,6 @@
 namespace cookillm::cuda {
 namespace {
 
-__device__ inline float bf16_round(float value) {
-  return __bfloat162float(__float2bfloat16_rn(value));
-}
-
 // 1 / sqrt(mean(x^2) + eps) of one row, from every thread of the block. sqrtf and the division are
 // correctly rounded without fast-math flags, which keeps this as close to torch.rsqrt as rsqrtf
 // would not.
@@ -52,10 +48,10 @@ __global__ void rms_norm_gated_kernel(__nv_bfloat16* __restrict__ out,
   __nv_bfloat16* row_out = out + static_cast<std::int64_t>(blockIdx.x) * dim;
   const float inv = inverse_rms(row, dim, eps);
   for (std::int64_t i = threadIdx.x; i < dim; i += blockDim.x) {
-    const float normed = bf16_round(__fmul_rn(__bfloat162float(row[i]), inv));
-    const float weighted = bf16_round(__fmul_rn(__bfloat162float(weight[i]), normed));
+    const float weighted =
+        __fmul_rn(__fmul_rn(__bfloat162float(row[i]), inv), __bfloat162float(weight[i]));
     const float z = __bfloat162float(gate_row[i]);
-    const float silu = __fdiv_rn(z, 1.0f + expf(-z));
+    const float silu = __fmul_rn(z, __fdiv_rn(1.0f, 1.0f + expf(-z)));
     row_out[i] = __float2bfloat16_rn(__fmul_rn(weighted, silu));
   }
 }

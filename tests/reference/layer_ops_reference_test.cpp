@@ -1,7 +1,8 @@
 // The step 4 kernels on the host against references from the model code (transformers,
-// compressed-tensors) on real tensors of the checkpoint: the int8 embedding, the RMSNorms, rotary
-// embeddings and the feed-forward half of layer 0. Needs COOKILLM_MODEL_DIR and COOKILLM_REF_DIR
-// in host.env and references from tools/ref/make_refs.sh; skipped otherwise.
+// compressed-tensors, and vLLM for the gated norm) on real tensors of the checkpoint: the int8
+// embedding, the RMSNorms, rotary embeddings and the feed-forward half of layer 0. Needs
+// COOKILLM_MODEL_DIR and COOKILLM_REF_DIR in host.env and references from tools/ref/make_refs.sh;
+// skipped otherwise.
 
 #include "core/device_arena.hpp"
 #include "core/host_backend.hpp"
@@ -88,7 +89,7 @@ struct NormCase {
 
 class NormReference : public LayerOpsReference, public ::testing::WithParamInterface<NormCase> {};
 
-TEST_P(NormReference, MatchesTransformers) {
+TEST_P(NormReference, MatchesTheReference) {
   const std::string layer = std::string(kPrefix) + GetParam().layer;
   COOKILLM_REF_OR_SKIP(x_ref, "norms/" + layer + ".x.npy");
   COOKILLM_REF_OR_SKIP(y_ref, "norms/" + layer + ".y.npy");

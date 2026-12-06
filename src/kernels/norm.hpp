@@ -1,6 +1,6 @@
 #pragma once
 
-// The RMSNorms of Qwen3.5, with the rounding the model code uses.
+// The RMSNorms of Qwen3.5, with the rounding vLLM uses.
 
 #include "core/backend.hpp"
 #include "core/status.hpp"
@@ -17,9 +17,9 @@ namespace cookillm {
 Status rms_norm(Backend& backend, const TensorView& out, const TensorView& in,
                 const TensorView& weight, float eps);
 
-// The Gated DeltaNet output norm, Qwen3_5RMSNormGated:
+// The Gated DeltaNet output norm, norm before gate, as vLLM's fused RMSNormGated computes it:
 //
-//   out = bf16(bf16(weight * bf16(x / rms(x))) * silu(gate))
+//   out = bf16(x / rms(x) * weight * silu(gate)), all in float32 and rounded once
 //
 // The weight multiplies directly, not as 1 + weight. `in` and `gate` may have spaced rows.
 Status rms_norm_gated(Backend& backend, const TensorView& out, const TensorView& in,

@@ -69,9 +69,9 @@ TEST(RmsNormGated, MultipliesByTheWeightAndTheSiluOfTheGate) {
                              view(gate.data(), DType::kBF16, {1, 2}),
                              view(weight.data(), DType::kBF16, {2}), 1e-12f)
                   .is_ok());
-  // The normed values are 1; silu(0) = 0 and silu(4) = 4 / (1 + e^-4).
+  // The normed values are 1; silu(0) = 0 and silu(4) = 4 / (1 + e^-4), rounded once at the end.
   EXPECT_EQ(bf16_bits_to_float(out[0]), 0.0f);
-  EXPECT_EQ(out[1], float_to_bf16_bits(0.5f * (4.0f / (1.0f + std::exp(-4.0f)))));
+  EXPECT_EQ(out[1], float_to_bf16_bits(1.0f * 0.5f * (4.0f * (1.0f / (1.0f + std::exp(-4.0f))))));
 }
 
 TEST(RmsNorm, RejectsBadArguments) {

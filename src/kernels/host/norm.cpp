@@ -8,10 +8,6 @@
 namespace cookillm::host {
 namespace {
 
-float bf16(float value) {
-  return bf16_bits_to_float(float_to_bf16_bits(value));
-}
-
 // 1 / sqrt(mean(x^2) + eps) of one row, summed in float32.
 float inverse_rms(const std::uint16_t* x, std::int64_t dim, float eps) {
   float sum = 0.0f;
@@ -54,10 +50,9 @@ void rms_norm_gated(const TensorView& out, const TensorView& in, const TensorVie
     const std::uint16_t* gate_row = g + r * gate.strides()[0];
     const float inv = inverse_rms(row, dim, eps);
     for (std::int64_t i = 0; i < dim; ++i) {
-      const float normed = bf16(bf16_bits_to_float(row[i]) * inv);
-      const float weighted = bf16(bf16_bits_to_float(w[i]) * normed);
+      const float weighted = bf16_bits_to_float(row[i]) * inv * bf16_bits_to_float(w[i]);
       const float z = bf16_bits_to_float(gate_row[i]);
-      const float silu = z / (1.0f + std::exp(-z));
+      const float silu = z * (1.0f / (1.0f + std::exp(-z)));
       y[r * dim + i] = float_to_bf16_bits(weighted * silu);
     }
   }
