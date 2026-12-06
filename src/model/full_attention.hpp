@@ -65,6 +65,35 @@ Result<KvCacheLayer> create_kv_cache_layer(Backend& backend, DeviceArena& arena,
                                            const FullAttention& attention, std::int64_t blocks,
                                            std::int64_t block_size);
 
+// One decode step runs in three stages, which full_attention_decode chains: project, attend and
+// output. Tests call them one at a time to check each against reference inputs.
+
+// The projected tensors of one decode step, each token's row ready for attention.
+struct AttentionProjections {
+  TensorView q;    // BF16 [seqs, heads, head_dim], after q_norm and RoPE
+  TensorView gate; // BF16 [seqs * heads, head_dim], rows may be spaced
+  TensorView k;    // BF16 [seqs, kv_heads, head_dim], after k_norm and RoPE
+  TensorView v;    // BF16 [seqs, kv_heads, head_dim]
+};
+
+// Projects in (BF16 [seqs, hidden]) to q, gate, k and v at `positions` (I32 [seqs, 3]). The
+// tensors live in `scratch`, which the caller gives back once the step is done.
+Result<AttentionProjections> full_attention_project(Backend& backend, const TensorView& in,
+                                                    const FullAttention& attention,
+                                                    const TensorView& positions,
+                                                    DeviceArena& scratch);
+
+// Writes the step's k and v to `cache`, attends each sequence's q to its cached tokens, and gates
+// the result: gated (BF16 [seqs, heads, head_dim]) = attention(q, cache) * sigmoid(gate).
+Status full_attention_attend(Backend& backend, const TensorView& gated,
+                             const AttentionProjections& projections,
+                             const FullAttention& attention, const KvCacheLayer& cache,
+                             const DecodeBatch& batch);
+
+// out (BF16 [seqs, hidden]) = o_proj(gated), with gated viewed as [seqs, heads * head_dim].
+Status full_attention_output(Backend& backend, const TensorView& out, const TensorView& gated,
+                             const FullAttention& attention, DeviceArena& scratch);
+
 // out (BF16 [seqs, hidden]) = the layer applied to in (BF16 [seqs, hidden]), one new token per
 // sequence; the new keys and values are written to `cache` first. Intermediate memory comes from
 // `scratch` and is given back before returning.

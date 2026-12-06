@@ -12,8 +12,8 @@ sees: itself and every earlier token in the cache.
 
 The projections use the int4 weights as Marlin multiplies them, with float32 sums. Every
 intermediate is rounded to bf16 where the engine stores one. x is random bf16 and positions are
-0, 1, ... on all three axes, as for text. Writes x, q (after RoPE), k (after RoPE), v, attn, gated
-and out as float32 .npy.
+0, 1, ... on all three axes, as for text. Writes x, q_raw and k_raw (the projections before their
+norms), q and k (after RoPE), gate, v, attn, gated and out as float32 .npy.
 
 usage: full_attention.py <model_dir> <layer> <tokens> <out_dir>
 """
@@ -74,11 +74,11 @@ def main() -> int:
 
     q_gate = linear(x, int4_weight(checkpoint, layer + ".q_proj")).view(tokens, heads,
                                                                          2 * head_dim)
-    q, gate = q_gate[..., :head_dim], q_gate[..., head_dim:]
-    k = linear(x, int4_weight(checkpoint, layer + ".k_proj")).view(tokens, kv_heads, head_dim)
+    q_raw, gate = q_gate[..., :head_dim], q_gate[..., head_dim:]
+    k_raw = linear(x, int4_weight(checkpoint, layer + ".k_proj")).view(tokens, kv_heads, head_dim)
     v = linear(x, int4_weight(checkpoint, layer + ".v_proj")).view(tokens, kv_heads, head_dim)
-    q = norm(checkpoint, layer + ".q_norm.weight", head_dim, eps)(q)
-    k = norm(checkpoint, layer + ".k_norm.weight", head_dim, eps)(k)
+    q = norm(checkpoint, layer + ".q_norm.weight", head_dim, eps)(q_raw)
+    k = norm(checkpoint, layer + ".k_norm.weight", head_dim, eps)(k_raw)
 
     positions = torch.arange(tokens)[None, None, :].expand(3, 1, tokens)
     cos, sin = Qwen3_5TextRotaryEmbedding(config)(x.float(), positions)
@@ -99,10 +99,11 @@ def main() -> int:
     out = linear(gated, int4_weight(checkpoint, layer + ".o_proj"))
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    for name, value in [("x", x), ("q", q), ("k", k), ("v", v), ("attn", attn),
-                        ("gated", gated), ("out", out)]:
+    saved = [("x", x), ("q_raw", q_raw), ("k_raw", k_raw), ("q", q), ("k", k), ("gate", gate),
+             ("v", v), ("attn", attn), ("gated", gated), ("out", out)]
+    for name, value in saved:
         np.save(out_dir / f"{layer}.{name}.npy", value.float().contiguous().numpy())
-    print(f"{out_dir}/{layer}.{{x,q,k,v,attn,gated,out}}.npy: {tokens} tokens")
+    print(f"{out_dir}/{layer}.{{{','.join(name for name, _ in saved)}}}.npy: {tokens} tokens")
     return 0
 
 

@@ -100,6 +100,19 @@ CloseStats compare_bf16_sum(std::span<const float> got, std::span<const float> w
   return stats;
 }
 
+CloseStats compare_within(std::span<const float> got, std::span<const float> want,
+                          std::span<const double> bounds) {
+  if (got.size() != want.size() || bounds.size() != want.size()) {
+    CloseStats stats;
+    stats.count = want.size();
+    stats.violations = std::max({got.size(), want.size(), bounds.size()});
+    return stats;
+  }
+  CloseStats stats = count_outside(got, want, [&](std::size_t i) { return bounds[i]; });
+  stats.reference_rms = rms(want);
+  return stats;
+}
+
 CloseStats compare_residual_sum(std::span<const float> got, std::span<const float> want,
                                 std::span<const float> y_want, double absolute_of_rms) {
   if (got.size() != want.size() || y_want.size() != want.size()) {

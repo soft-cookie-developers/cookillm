@@ -24,80 +24,6 @@ Result<TensorView> scratch_bf16(Backend& backend, DeviceArena& scratch, Dims sha
   return TensorView::contiguous(data, DType::kBF16, shape, backend.device());
 }
 
-Status decode(Backend& backend, const TensorView& out, const TensorView& in, const FullAttention& a,
-              const KvCacheLayer& cache, const DecodeBatch& batch, DeviceArena& scratch) {
-  const std::int64_t seqs = in.shape()[0];
-  const std::int64_t q_width = a.heads * a.head_dim;
-  const std::int64_t kv_width = a.kv_heads * a.head_dim;
-
-  TensorView q_gate;
-  COOKILLM_ASSIGN_OR_RETURN(q_gate, scratch_bf16(backend, scratch, Dims({seqs, 2 * q_width})));
-  TensorView k_raw;
-  COOKILLM_ASSIGN_OR_RETURN(k_raw, scratch_bf16(backend, scratch, Dims({seqs, kv_width})));
-  TensorView v;
-  COOKILLM_ASSIGN_OR_RETURN(v, scratch_bf16(backend, scratch, Dims({seqs, kv_width})));
-  COOKILLM_RETURN_IF_ERROR(int4_linear(backend, q_gate, in, a.q_proj, scratch));
-  COOKILLM_RETURN_IF_ERROR(int4_linear(backend, k_raw, in, a.k_proj, scratch));
-  COOKILLM_RETURN_IF_ERROR(int4_linear(backend, v, in, a.v_proj, scratch));
-
-  // q_proj's output holds, per head, head_dim query values and then head_dim gate values: as
-  // [seqs * heads, 2 * head_dim] rows, the query is the first half and the gate the second.
-  const std::int64_t head_rows = seqs * a.heads;
-  TensorView query_rows;
-  COOKILLM_ASSIGN_OR_RETURN(
-      query_rows, TensorView::strided(q_gate.data(), DType::kBF16, Dims({head_rows, a.head_dim}),
-                                      Dims({2 * a.head_dim, 1}), backend.device()));
-  TensorView gate_rows;
-  COOKILLM_ASSIGN_OR_RETURN(
-      gate_rows, TensorView::strided(static_cast<std::uint16_t*>(q_gate.data()) + a.head_dim,
-                                     DType::kBF16, Dims({head_rows, a.head_dim}),
-                                     Dims({2 * a.head_dim, 1}), backend.device()));
-
-  TensorView q;
-  COOKILLM_ASSIGN_OR_RETURN(q, scratch_bf16(backend, scratch, Dims({seqs, a.heads, a.head_dim})));
-  TensorView k;
-  COOKILLM_ASSIGN_OR_RETURN(k,
-                            scratch_bf16(backend, scratch, Dims({seqs, a.kv_heads, a.head_dim})));
-  TensorView q_rows;
-  COOKILLM_ASSIGN_OR_RETURN(q_rows, TensorView::contiguous(q.data(), DType::kBF16,
-                                                           Dims({head_rows, a.head_dim}),
-                                                           backend.device()));
-  const Dims kv_rows_shape({seqs * a.kv_heads, a.head_dim});
-  TensorView k_raw_rows;
-  COOKILLM_ASSIGN_OR_RETURN(k_raw_rows, TensorView::contiguous(k_raw.data(), DType::kBF16,
-                                                               kv_rows_shape, backend.device()));
-  TensorView k_rows;
-  COOKILLM_ASSIGN_OR_RETURN(
-      k_rows, TensorView::contiguous(k.data(), DType::kBF16, kv_rows_shape, backend.device()));
-  COOKILLM_RETURN_IF_ERROR(rms_norm(backend, q_rows, query_rows, a.q_norm, a.eps));
-  COOKILLM_RETURN_IF_ERROR(rms_norm(backend, k_rows, k_raw_rows, a.k_norm, a.eps));
-  COOKILLM_RETURN_IF_ERROR(apply_rope(backend, q, batch.positions, a.rope));
-  COOKILLM_RETURN_IF_ERROR(apply_rope(backend, k, batch.positions, a.rope));
-
-  TensorView v_heads;
-  COOKILLM_ASSIGN_OR_RETURN(v_heads, TensorView::contiguous(v.data(), DType::kBF16,
-                                                            Dims({seqs, a.kv_heads, a.head_dim}),
-                                                            backend.device()));
-  COOKILLM_RETURN_IF_ERROR(write_kv_cache(backend, cache.k, cache.v, k, v_heads, batch.slots));
-
-  TensorView attended;
-  COOKILLM_ASSIGN_OR_RETURN(attended,
-                            scratch_bf16(backend, scratch, Dims({seqs, a.heads, a.head_dim})));
-  const float scale = 1.0f / std::sqrt(static_cast<float>(a.head_dim));
-  COOKILLM_RETURN_IF_ERROR(paged_attention_decode(backend, attended, q, cache.k, cache.v,
-                                                  batch.block_tables, batch.context_lens, scale));
-
-  TensorView attended_rows;
-  COOKILLM_ASSIGN_OR_RETURN(attended_rows, TensorView::contiguous(attended.data(), DType::kBF16,
-                                                                  Dims({head_rows, a.head_dim}),
-                                                                  backend.device()));
-  COOKILLM_RETURN_IF_ERROR(sigmoid_gate_mul(backend, attended_rows, attended_rows, gate_rows));
-  TensorView gated;
-  COOKILLM_ASSIGN_OR_RETURN(gated, TensorView::contiguous(attended.data(), DType::kBF16,
-                                                          Dims({seqs, q_width}), backend.device()));
-  return int4_linear(backend, out, gated, a.o_proj, scratch);
-}
-
 } // namespace
 
 Result<RopeTable> rope_table_for(const TextConfig& config) {
@@ -178,14 +104,112 @@ Result<KvCacheLayer> create_kv_cache_layer(Backend& backend, DeviceArena& arena,
   return cache;
 }
 
-Status full_attention_decode(Backend& backend, const TensorView& out, const TensorView& in,
-                             const FullAttention& attention, const KvCacheLayer& cache,
-                             const DecodeBatch& batch, DeviceArena& scratch) {
+Result<AttentionProjections> full_attention_project(Backend& backend, const TensorView& in,
+                                                    const FullAttention& a,
+                                                    const TensorView& positions,
+                                                    DeviceArena& scratch) {
   if (in.rank() != 2) {
     return invalid("in has shape " + in.shape().to_string() + ", expected rank 2");
   }
+  const std::int64_t seqs = in.shape()[0];
+  const std::int64_t q_width = a.heads * a.head_dim;
+  const std::int64_t kv_width = a.kv_heads * a.head_dim;
+
+  TensorView q_gate;
+  COOKILLM_ASSIGN_OR_RETURN(q_gate, scratch_bf16(backend, scratch, Dims({seqs, 2 * q_width})));
+  TensorView k_raw;
+  COOKILLM_ASSIGN_OR_RETURN(k_raw, scratch_bf16(backend, scratch, Dims({seqs, kv_width})));
+  AttentionProjections p;
+  COOKILLM_ASSIGN_OR_RETURN(p.v,
+                            scratch_bf16(backend, scratch, Dims({seqs, a.kv_heads, a.head_dim})));
+  TensorView v_rows;
+  COOKILLM_ASSIGN_OR_RETURN(
+      v_rows,
+      TensorView::contiguous(p.v.data(), DType::kBF16, Dims({seqs, kv_width}), backend.device()));
+  COOKILLM_RETURN_IF_ERROR(int4_linear(backend, q_gate, in, a.q_proj, scratch));
+  COOKILLM_RETURN_IF_ERROR(int4_linear(backend, k_raw, in, a.k_proj, scratch));
+  COOKILLM_RETURN_IF_ERROR(int4_linear(backend, v_rows, in, a.v_proj, scratch));
+
+  // q_proj's output holds, per head, head_dim query values and then head_dim gate values: as
+  // [seqs * heads, 2 * head_dim] rows, the query is the first half and the gate the second.
+  const std::int64_t head_rows = seqs * a.heads;
+  TensorView query_rows;
+  COOKILLM_ASSIGN_OR_RETURN(
+      query_rows, TensorView::strided(q_gate.data(), DType::kBF16, Dims({head_rows, a.head_dim}),
+                                      Dims({2 * a.head_dim, 1}), backend.device()));
+  COOKILLM_ASSIGN_OR_RETURN(
+      p.gate, TensorView::strided(static_cast<std::uint16_t*>(q_gate.data()) + a.head_dim,
+                                  DType::kBF16, Dims({head_rows, a.head_dim}),
+                                  Dims({2 * a.head_dim, 1}), backend.device()));
+
+  COOKILLM_ASSIGN_OR_RETURN(p.q, scratch_bf16(backend, scratch, Dims({seqs, a.heads, a.head_dim})));
+  COOKILLM_ASSIGN_OR_RETURN(p.k,
+                            scratch_bf16(backend, scratch, Dims({seqs, a.kv_heads, a.head_dim})));
+  TensorView q_rows;
+  COOKILLM_ASSIGN_OR_RETURN(q_rows, TensorView::contiguous(p.q.data(), DType::kBF16,
+                                                           Dims({head_rows, a.head_dim}),
+                                                           backend.device()));
+  const Dims kv_rows_shape({seqs * a.kv_heads, a.head_dim});
+  TensorView k_raw_rows;
+  COOKILLM_ASSIGN_OR_RETURN(k_raw_rows, TensorView::contiguous(k_raw.data(), DType::kBF16,
+                                                               kv_rows_shape, backend.device()));
+  TensorView k_rows;
+  COOKILLM_ASSIGN_OR_RETURN(
+      k_rows, TensorView::contiguous(p.k.data(), DType::kBF16, kv_rows_shape, backend.device()));
+  COOKILLM_RETURN_IF_ERROR(rms_norm(backend, q_rows, query_rows, a.q_norm, a.eps));
+  COOKILLM_RETURN_IF_ERROR(rms_norm(backend, k_rows, k_raw_rows, a.k_norm, a.eps));
+  COOKILLM_RETURN_IF_ERROR(apply_rope(backend, p.q, positions, a.rope));
+  COOKILLM_RETURN_IF_ERROR(apply_rope(backend, p.k, positions, a.rope));
+  return p;
+}
+
+Status full_attention_attend(Backend& backend, const TensorView& gated,
+                             const AttentionProjections& p, const FullAttention& a,
+                             const KvCacheLayer& cache, const DecodeBatch& batch) {
+  if (gated.rank() != 3) {
+    return invalid("gated has shape " + gated.shape().to_string() + ", expected rank 3");
+  }
+  COOKILLM_RETURN_IF_ERROR(write_kv_cache(backend, cache.k, cache.v, p.k, p.v, batch.slots));
+  const float scale = 1.0f / std::sqrt(static_cast<float>(a.head_dim));
+  COOKILLM_RETURN_IF_ERROR(paged_attention_decode(backend, gated, p.q, cache.k, cache.v,
+                                                  batch.block_tables, batch.context_lens, scale));
+  TensorView rows;
+  COOKILLM_ASSIGN_OR_RETURN(rows,
+                            TensorView::contiguous(gated.data(), DType::kBF16,
+                                                   Dims({gated.shape()[0] * a.heads, a.head_dim}),
+                                                   backend.device()));
+  return sigmoid_gate_mul(backend, rows, rows, p.gate);
+}
+
+Status full_attention_output(Backend& backend, const TensorView& out, const TensorView& gated,
+                             const FullAttention& a, DeviceArena& scratch) {
+  if (gated.rank() != 3) {
+    return invalid("gated has shape " + gated.shape().to_string() + ", expected rank 3");
+  }
+  TensorView rows;
+  COOKILLM_ASSIGN_OR_RETURN(rows,
+                            TensorView::contiguous(gated.data(), DType::kBF16,
+                                                   Dims({gated.shape()[0], a.heads * a.head_dim}),
+                                                   backend.device()));
+  return int4_linear(backend, out, rows, a.o_proj, scratch);
+}
+
+Status full_attention_decode(Backend& backend, const TensorView& out, const TensorView& in,
+                             const FullAttention& attention, const KvCacheLayer& cache,
+                             const DecodeBatch& batch, DeviceArena& scratch) {
   const DeviceArena::Mark before = scratch.mark();
-  const Status status = decode(backend, out, in, attention, cache, batch, scratch);
+  const Status status = [&]() -> Status {
+    AttentionProjections projections;
+    COOKILLM_ASSIGN_OR_RETURN(
+        projections, full_attention_project(backend, in, attention, batch.positions, scratch));
+    TensorView gated;
+    COOKILLM_ASSIGN_OR_RETURN(
+        gated,
+        scratch_bf16(backend, scratch, Dims({in.shape()[0], attention.heads, attention.head_dim})));
+    COOKILLM_RETURN_IF_ERROR(
+        full_attention_attend(backend, gated, projections, attention, cache, batch));
+    return full_attention_output(backend, out, gated, attention, scratch);
+  }();
   // Work on the backend runs in order, so the intermediates are not reused before it is done.
   COOKILLM_RETURN_IF_ERROR(scratch.release_to(before));
   return status;

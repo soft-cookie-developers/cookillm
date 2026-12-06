@@ -25,6 +25,11 @@ struct CloseStats {
   std::string to_string() const;
 };
 
+// Each element must satisfy |got - want| <= bounds[i], for bounds worked out from how the error of
+// earlier stages carries into this one.
+CloseStats compare_within(std::span<const float> got, std::span<const float> want,
+                          std::span<const double> bounds);
+
 // Each element must satisfy |got - want| <= relative * |want| + absolute_of_rms * rms(want).
 // The rms term gives elements near zero, where a relative bound means nothing, the same slack as
 // a typical element.

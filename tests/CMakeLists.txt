@@ -17,7 +17,8 @@ add_library(cookillm_test_support STATIC
   support/refs.cpp
   support/checkpoint_view.cpp
   support/decode_plan.cpp
-  support/attention_run.cpp)
+  support/attention_run.cpp
+  support/attention_bounds.cpp)
 target_include_directories(cookillm_test_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(cookillm_test_support
   PRIVATE COOKILLM_HOST_ENV_PATH="${PROJECT_SOURCE_DIR}/host.env")
