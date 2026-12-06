@@ -43,14 +43,16 @@ struct StageCheck {
 //   v, gate   the projections, one bf16 step plus the int4_linear slack
 //   q, k      the projections' bound carried through the norm and RoPE, plus one step
 //   gated     attention recomputed in float64 from the chain's own q, gate, k and v, with the
-//             model code's rounding points: one step plus the slack of a sum
+//             model code's rounding points, within attend's bound (below)
 //   out       one step plus the int4_linear slack, plus |o_proj| applied to how far the chain's
 //             gated values are from the reference's
 std::vector<StageCheck> check_chain(const AttentionRows& rows, const AttentionRefs& refs,
                                     const AttentionLayerFacts& facts);
 
-// Checks one sequence of run_attention_stages_on_refs: attend's gated and output's out, each one
-// bf16 step plus the slack of a sum.
+// Checks one sequence of run_attention_stages_on_refs. attend rounds twice, attention to bf16 and
+// then the product with bf16(sigmoid(gate)), so gated may be one of its own steps off plus one
+// attention step (and the slack of that sum) scaled by the gate. output's out is one step plus
+// the int4_linear slack.
 std::vector<StageCheck> check_stages_on_refs(const AttentionRows& rows, const AttentionRefs& refs);
 
 } // namespace cookillm::testing

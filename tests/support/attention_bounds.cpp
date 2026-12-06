@@ -25,6 +25,11 @@ float round_bf16(double value) {
   return bf16_bits_to_float(float_to_bf16_bits(static_cast<float>(value)));
 }
 
+// bf16(sigmoid(gate)), as the model code rounds it before the product.
+double gate_sigmoid(float gate) {
+  return round_bf16(1.0 / (1.0 + std::exp(-static_cast<double>(gate))));
+}
+
 std::span<const float> first(const NpyF32& ref, std::size_t count) {
   return std::span(ref.values).first(count);
 }
@@ -91,17 +96,22 @@ std::vector<double> projected_bounds(std::span<const float> raw, std::span<const
   return bounds;
 }
 
-// The gated values the model code computes from q, gate, k and v of one sequence, causal, in
-// float64 with its rounding points: bf16(bf16(softmax(q k / sqrt(d)) v) * bf16(sigmoid(gate))).
-std::vector<float> attend_reference(std::span<const float> q, std::span<const float> gate,
-                                    std::span<const float> k, std::span<const float> v,
-                                    const AttentionLayerFacts& facts) {
+// What the model code computes from q, gate, k and v of one sequence, causal, in float64 with
+// its rounding points: attn = bf16(softmax(q k / sqrt(d)) v), gated = bf16(attn * bf16(sigmoid)).
+struct Attended {
+  std::vector<float> attn;
+  std::vector<float> gated;
+};
+
+Attended attend_reference(std::span<const float> q, std::span<const float> gate,
+                          std::span<const float> k, std::span<const float> v,
+                          const AttentionLayerFacts& facts) {
   const auto d = static_cast<std::size_t>(facts.head_dim);
   const auto heads = static_cast<std::size_t>(facts.heads);
   const auto kv_heads = static_cast<std::size_t>(facts.kv_heads);
   const std::size_t tokens = q.size() / (heads * d);
   const double scale = 1.0 / std::sqrt(static_cast<double>(d));
-  std::vector<float> gated(q.size());
+  Attended result{std::vector<float>(q.size()), std::vector<float>(q.size())};
   std::vector<double> weights(tokens);
   for (std::size_t t = 0; t < tokens; ++t) {
     for (std::size_t h = 0; h < heads; ++h) {
@@ -128,12 +138,27 @@ std::vector<float> attend_reference(std::span<const float> q, std::span<const fl
           sum += weights[j] * v[(j * kv_heads + kv) * d + i];
         }
         const std::size_t at = (t * heads + h) * d + i;
-        const float sigmoid = round_bf16(1.0 / (1.0 + std::exp(-static_cast<double>(gate[at]))));
-        gated[at] = round_bf16(static_cast<double>(round_bf16(sum / total)) * sigmoid);
+        result.attn[at] = round_bf16(sum / total);
+        result.gated[at] =
+            round_bf16(static_cast<double>(result.attn[at]) * gate_sigmoid(gate[at]));
       }
     }
   }
-  return gated;
+  return result;
+}
+
+// Bounds on gated, which attend rounds twice: attention to bf16, then the product with the gate.
+// An attention value on a rounding tie can land either side, a step that the gate scales and that
+// may sit in a larger binade than the product's. So: one step of gated, plus bf16(sigmoid(gate))
+// times one step of attention plus the slack of its sum.
+std::vector<double> attend_bounds(std::span<const float> gated, std::span<const float> attn,
+                                  std::span<const float> gate) {
+  const double attn_slack = kLinearAbsoluteOfRms * rms(attn);
+  std::vector<double> bounds(gated.size());
+  for (std::size_t i = 0; i < gated.size(); ++i) {
+    bounds[i] = bf16_step(gated[i]) + gate_sigmoid(gate[i]) * (bf16_step(attn[i]) + attn_slack);
+  }
+  return bounds;
 }
 
 // One step plus the linear slack for each output, plus sum_i |W[j][i]| |in_got[i] - in_want[i]|
@@ -211,9 +236,10 @@ std::vector<StageCheck> check_chain(const AttentionRows& rows, const AttentionRe
                        f.kv_heads, f.head_dim);
   checks.push_back({"k", compare_within(rows.k, first(refs.k, kv_n), k_bounds)});
 
-  const std::vector<float> attended = attend_reference(rows.q, rows.gate, rows.k, rows.v, f);
+  const Attended attended = attend_reference(rows.q, rows.gate, rows.k, rows.v, f);
   checks.push_back({"gated, against attention of the chain's own inputs",
-                    compare_bf16_sum(rows.gated, attended, kLinearAbsoluteOfRms)});
+                    compare_within(rows.gated, attended.gated,
+                                   attend_bounds(attended.gated, attended.attn, rows.gate))});
 
   const std::size_t out_n = rows.out.size();
   const std::vector<double> out_bounds =
@@ -224,9 +250,12 @@ std::vector<StageCheck> check_chain(const AttentionRows& rows, const AttentionRe
 }
 
 std::vector<StageCheck> check_stages_on_refs(const AttentionRows& rows, const AttentionRefs& refs) {
+  const std::size_t n = rows.gated.size();
   return {
       {"attend on the reference's q, gate, k, v",
-       compare_bf16_sum(rows.gated, first(refs.gated, rows.gated.size()), kLinearAbsoluteOfRms)},
+       compare_within(
+           rows.gated, first(refs.gated, n),
+           attend_bounds(first(refs.gated, n), first(refs.attn, n), first(refs.gate, n)))},
       {"output on the reference's gated values",
        compare_bf16_sum(rows.out, first(refs.out, rows.out.size()), kLinearAbsoluteOfRms)},
   };
