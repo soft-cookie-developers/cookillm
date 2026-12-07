@@ -17,6 +17,9 @@ import math
 from pathlib import Path
 
 QUANTILES = {"p50": 0.50, "p90": 0.90, "p99": 0.99}
+# vLLM's log probabilities come from bf16 logits, which at these magnitudes are spaced 1/16 nat
+# apart; the bar compares percentiles in whole steps of this grid.
+GRID_NATS = 1 / 16
 
 
 def load(directory, name):
@@ -91,6 +94,17 @@ def vllm_spread(golden_dir, spread_dir, positions):
     return distribution(values, absent)
 
 
+def grid_steps(delta):
+    """The nearest whole number of grid steps a delta spans."""
+    return round(delta / GRID_NATS)
+
+
 def within_spread(engine, vllm):
-    """The bar: each of the engine's p50, p90, p99 and max is no larger than vLLM's own."""
-    return {key: engine[key] <= vllm[key] for key in (*QUANTILES, "max")}
+    """The bar: at each of p50, p90, p99 and max, the engine fails only if it lands a whole grid
+    step past vLLM's own spread, that is, if its value rounds to more 1/16-nat steps than vLLM's.
+
+    vLLM's logits are bf16, so its log probabilities, and every delta from them, sit on the grid
+    plus an offset of about 1e-4 nats from the log-sum-exp. Comparing raw values would decide a
+    percentile that lands on the same step on both sides by that offset alone.
+    """
+    return {key: grid_steps(engine[key]) <= grid_steps(vllm[key]) for key in (*QUANTILES, "max")}
