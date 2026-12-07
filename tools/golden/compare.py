@@ -6,9 +6,11 @@ forced); the other generates greedily for as many tokens (free running). This sc
 and checks:
 
   top-1        the engine's most probable token equals vLLM's on at least 99% of positions
-  logprobs     at each position, the engine's log probability of each of vLLM's top 20 tokens is
-               within 0.05 nats of vLLM's; reported as the share of positions where all 20 are,
-               which must also reach 99%
+  logprobs     the engine's |delta logprob| from vLLM on vLLM's top 20 tokens is no wider than
+               vLLM's own: its p50, p90, p99 and max are each no larger than those of a second
+               vLLM recording (another attention backend) against the golden, both measured on
+               the positions where the two vLLM recordings agree on every earlier token (see
+               spread.py); the bar is fixed by that recorded pair
   greedy       the free-running tokens equal vLLM's for the first 64 (or all of them, when vLLM
                stopped sooner) on at least 6 of the 8 prompts
   memory       weights plus one sequence's cache and workspace at 16k tokens stay under 23 GB;
@@ -17,7 +19,11 @@ and checks:
 vLLM prefills a prompt with chunked kernels while the engine feeds it one token at a time, so
 exact equality is not expected anywhere.
 
-usage: compare.py <cookillm-score> <model_dir> <golden_dir> <results.json> [prompt names...]
+Each prompt's engine output is saved under <engine_dir>; a prompt whose output is already there
+is judged from it without running the engine again.
+
+usage: compare.py <cookillm-score> <model_dir> <golden_dir> <spread_dir> <engine_dir>
+                  <results.json> [prompt names...]
 """
 
 import json
@@ -29,9 +35,9 @@ import threading
 import time
 from pathlib import Path
 
+import spread
+
 TOP1_SHARE = 0.99
-LOGPROB_NATS = 0.05
-LOGPROB_SHARE = 0.99
 GREEDY_TOKENS = 64
 GREEDY_PROMPTS = 6
 MEMORY_LIMIT_GB = 23.0
@@ -95,49 +101,45 @@ def run_engine(score, model_dir, golden):
     return forced, greedy, done.stderr, seconds, memory.peak_mib
 
 
-def compare_prompt(golden, forced, greedy):
+def engine_output(score, model_dir, golden, engine_dir):
+    """The engine's output for one prompt, from <engine_dir> if saved there, else from a run."""
+    saved = Path(engine_dir) / f"{golden['name']}.json"
+    if saved.exists():
+        return json.loads(saved.read_text()) | {"reused": True}
+    forced, greedy, stderr, seconds, peak_mib = run_engine(score, model_dir, golden)
+    output = {"forced": forced, "greedy": greedy, "stderr": stderr, "seconds": round(seconds, 1),
+              "peak_gpu_mib": peak_mib}
+    saved.parent.mkdir(parents=True, exist_ok=True)
+    saved.write_text(json.dumps(output))
+    return output | {"reused": False}
+
+
+def compare_prompt(golden, forced, greedy, scored):
     steps = len(golden["output_ids"])
     if len(forced) != steps or len(greedy) != steps:
         raise RuntimeError(f"{golden['name']}: {len(forced)} forced and {len(greedy)} greedy "
                            f"positions for {steps} golden tokens")
     top1_agree = 0
-    within = 0
-    deltas = []
-    missing = 0
-    worst = None
-    for position, (engine, reference) in enumerate(zip(forced, golden["top_logprobs"])):
+    for engine, reference in zip(forced, golden["top_logprobs"]):
         reference = {int(k): v for k, v in reference.items()}
         vllm_top1 = max(reference.items(), key=lambda kv: (kv[1], -kv[0]))[0]
-        engine_top1 = next(iter(engine))
+        # The engine lists its tokens most probable first.
+        engine_top1 = int(next(iter(engine)))
         top1_agree += engine_top1 == vllm_top1
-        step_max = 0.0
-        for token, logprob in reference.items():
-            if token not in engine:
-                # Beyond the engine's top 64: as far off as anything can be at this position.
-                missing += 1
-                step_max = float("inf")
-                continue
-            delta = abs(engine[token] - logprob)
-            deltas.append(delta)
-            step_max = max(step_max, delta)
-        within += step_max <= LOGPROB_NATS
-        if worst is None or step_max > worst["max_delta"]:
-            worst = {"position": position, "max_delta": step_max}
+    scored_deltas, scored_absent = spread.deltas(golden["top_logprobs"], forced, scored)
+    all_deltas, all_absent = spread.deltas(golden["top_logprobs"], forced, steps)
     matched = 0
     for engine_id, vllm_id in zip(greedy, golden["output_ids"]):
         if engine_id != vllm_id:
             break
         matched += 1
-    deltas.sort()
     return {
         "steps": steps,
         "top1_agree": top1_agree,
-        "logprob_within": within,
-        "logprob_missing": missing,
-        "delta_median": deltas[len(deltas) // 2] if deltas else None,
-        "delta_p99": deltas[int(len(deltas) * 0.99)] if deltas else None,
-        "delta_max": deltas[-1] if deltas else None,
-        "worst_position": worst,
+        "scored_positions": scored,
+        "scored_deltas": scored_deltas,
+        "scored_absent": scored_absent,
+        "all_positions": spread.distribution(all_deltas, all_absent),
         "greedy_matched": matched,
         "greedy_needed": min(GREEDY_TOKENS, steps),
         "golden_finish": golden["finish_reason"],
@@ -148,38 +150,46 @@ MEMORY_LINE = re.compile(r"memory: .* = ([0-9.]+) GiB")
 
 
 def main():
-    score, model_dir, golden_dir, results_file, *only = sys.argv[1:]
+    score, model_dir, golden_dir, spread_dir, engine_dir, results_file, *only = sys.argv[1:]
     run = json.loads((Path(golden_dir) / "run.json").read_text())
     names = [p["name"] for p in run["prompts"] if not only or p["name"] in only]
+    scored = spread.scored_positions(golden_dir, spread_dir, names)
+    vllm = spread.vllm_spread(golden_dir, spread_dir, scored)
 
     results = {}
     for name in names:
-        golden = json.loads((Path(golden_dir) / f"{name}.json").read_text())
-        forced, greedy, stderr, seconds, peak_mib = run_engine(score, model_dir, golden)
-        result = compare_prompt(golden, forced, greedy)
+        golden = spread.load(golden_dir, name)
+        output = engine_output(score, model_dir, golden, engine_dir)
+        result = compare_prompt(golden, output["forced"], output["greedy"], scored[name])
         result["prompt_tokens"] = len(golden["prompt_ids"])
-        result["seconds"] = round(seconds, 1)
-        result["peak_gpu_mib"] = peak_mib
-        found = MEMORY_LINE.search(stderr)
+        result["seconds"] = output["seconds"]
+        result["peak_gpu_mib"] = output["peak_gpu_mib"]
+        result["reused_engine_output"] = output["reused"]
+        found = MEMORY_LINE.search(output["stderr"])
         result["one_sequence_gib"] = float(found.group(1)) if found else None
-        result["engine_stderr"] = stderr.strip().splitlines()
+        result["engine_stderr"] = output["stderr"].strip().splitlines()
         results[name] = result
         print(f"{name:26s} {result['prompt_tokens']:6d} prompt  "
               f"top-1 {result['top1_agree']}/{result['steps']}  "
-              f"logprobs within {result['logprob_within']}/{result['steps']}  "
-              f"max delta {result['delta_max']:.4f}  "
+              f"scored {scored[name]:3d}  "
+              f"max delta {result['all_positions']['max']:.4f}  "
               f"greedy {result['greedy_matched']}/{result['greedy_needed']}  "
-              f"{seconds:.0f} s, peak {peak_mib} MiB", flush=True)
+              f"{result['seconds']:.0f} s{' (saved)' if output['reused'] else ''}, "
+              f"peak {result['peak_gpu_mib']} MiB", flush=True)
+
+    engine = spread.distribution([d for r in results.values() for d in r.pop("scored_deltas")],
+                                 sum(r["scored_absent"] for r in results.values()))
 
     steps = sum(r["steps"] for r in results.values())
     top1 = sum(r["top1_agree"] for r in results.values()) / steps
-    within = sum(r["logprob_within"] for r in results.values()) / steps
     greedy_ok = sum(r["greedy_matched"] >= r["greedy_needed"] for r in results.values())
     longest = max(results.values(), key=lambda r: r["prompt_tokens"])
     memory_gb = longest["one_sequence_gib"] * 1024**3 / 1e9 if longest["one_sequence_gib"] else None
     verdict = {
         "top1": {"share": top1, "pass": top1 >= TOP1_SHARE},
-        "logprobs": {"share": within, "pass": within >= LOGPROB_SHARE},
+        "logprobs": {"positions": sum(scored.values()), "engine": engine, "vllm": vllm,
+                     "within": spread.within_spread(engine, vllm),
+                     "pass": all(spread.within_spread(engine, vllm).values())},
         "greedy": {"prompts": greedy_ok, "of": len(results),
                    "pass": greedy_ok >= GREEDY_PROMPTS * len(results) / 8},
         "memory": {"gb": memory_gb, "at_prompt_tokens": longest["prompt_tokens"],
