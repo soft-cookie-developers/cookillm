@@ -35,6 +35,7 @@ add_executable(cookillm_core_tests
   core/status_test.cpp
   core/device_test.cpp
   core/dtype_test.cpp
+  core/ggml_type_test.cpp
   core/half_test.cpp
   core/tensor_view_test.cpp
   core/device_buffer_test.cpp
@@ -47,6 +48,9 @@ add_executable(cookillm_io_tests
   io/safetensors_writer.cpp
   io/safetensors_test.cpp
   io/checkpoint_test.cpp
+  io/gguf_writer.cpp
+  io/gguf_test.cpp
+  io/gguf_checkpoint_test.cpp
   io/model_config_test.cpp
   io/generation_config_test.cpp)
 target_link_libraries(cookillm_io_tests
@@ -129,3 +133,12 @@ add_test(NAME inspect_listing_matches_python
           ${PROJECT_SOURCE_DIR}/tools/ref/list_tensors.py
           ${PROJECT_SOURCE_DIR}/host.env)
 set_tests_properties(inspect_listing_matches_python PROPERTIES SKIP_RETURN_CODE 77)
+
+# The GGUF parser against llama.cpp's gguf-py, byte for byte, on the real GGUF checkpoint. Skipped
+# (exit 77) when host.env does not name it.
+add_test(NAME inspect_gguf_listing_matches_gguf_py
+  COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/integration/compare_gguf_listing.sh
+          $<TARGET_FILE:cookillm-inspect>
+          ${PROJECT_SOURCE_DIR}/tools/ref/list_gguf.py
+          ${PROJECT_SOURCE_DIR}/host.env)
+set_tests_properties(inspect_gguf_listing_matches_gguf_py PROPERTIES SKIP_RETURN_CODE 77)
