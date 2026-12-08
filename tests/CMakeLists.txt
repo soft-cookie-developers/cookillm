@@ -24,7 +24,8 @@ add_library(cookillm_test_support STATIC
   support/deltanet_bounds.cpp
   support/model_run.cpp
   support/model_checks.cpp
-  support/gguf_refs.cpp)
+  support/gguf_refs.cpp
+  support/mmvq_refs.cpp)
 target_include_directories(cookillm_test_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(cookillm_test_support
   PRIVATE COOKILLM_HOST_ENV_PATH="${PROJECT_SOURCE_DIR}/host.env")
@@ -60,6 +61,7 @@ gtest_discover_tests(cookillm_io_tests)
 
 add_executable(cookillm_kernel_tests
   kernels/dequant_test.cpp
+  kernels/ggml_matvec_test.cpp
   kernels/linear_test.cpp
   kernels/marlin_scale_layout_test.cpp
   kernels/embedding_test.cpp
@@ -115,6 +117,7 @@ if(COOKILLM_GPU_TESTS)
     gpu/cuda_backend_test.cpp
     gpu/int4_linear_gpu_test.cpp
     gpu/ggml_dequant_gpu_test.cpp
+    gpu/ggml_matvec_gpu_test.cpp
     gpu/layer_ops_gpu_test.cpp
     gpu/full_attention_gpu_test.cpp
     gpu/gated_deltanet_gpu_test.cpp
