@@ -4,14 +4,15 @@
 
 #include "core/cuda_backend.hpp"
 #include "core/device_arena.hpp"
+#include "core/half.hpp"
 #include "core/host_backend.hpp"
 #include "kernels/dequant.hpp"
 #include "support/gguf_refs.hpp"
 
-#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -19,11 +20,49 @@
 namespace cookillm {
 namespace {
 
-// CUDA may fuse d * q - m into one rounding where the host rounds the product first, so Q4_K and
-// Q5_K can differ by an ulp of the product. Every other type multiplies only and must match bit
-// for bit.
-bool may_fuse(GgmlType type) {
-  return type == GgmlType::kQ4_K || type == GgmlType::kQ5_K;
+// llama.cpp's CUDA kernels round Q4_K and Q5_K's d * q - m once, as a fused multiply-add, where
+// ggml's CPU code (and so the host kernel) rounds the product first. For those two types the
+// expected values are computed here from the raw blocks with std::fma; every other type must equal
+// the host bit for bit.
+std::pair<std::uint8_t, std::uint8_t> scale_min_k4(int j, const std::uint8_t* q) {
+  if (j < 4) {
+    return {static_cast<std::uint8_t>(q[j] & 63), static_cast<std::uint8_t>(q[j + 4] & 63)};
+  }
+  return {static_cast<std::uint8_t>((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4)),
+          static_cast<std::uint8_t>((q[j + 4] >> 4) | ((q[j - 0] >> 6) << 4))};
+}
+
+// Q4_K: d, dmin (binary16), 12 bytes of scales, 128 bytes of quants. Q5_K adds 32 bytes of high
+// bits before the quants.
+std::vector<float> fused_k_quants(const std::vector<std::uint8_t>& blocks, GgmlType type) {
+  const bool five = type == GgmlType::kQ5_K;
+  const std::size_t block_bytes = five ? 176 : 144;
+  std::vector<float> out;
+  for (std::size_t b = 0; b < blocks.size(); b += block_bytes) {
+    const std::uint8_t* x = blocks.data() + b;
+    std::uint16_t bits[2];
+    std::memcpy(bits, x, 4);
+    const float d = f16_bits_to_float(bits[0]);
+    const float dmin = f16_bits_to_float(bits[1]);
+    const std::uint8_t* scales = x + 4;
+    const std::uint8_t* qh = x + 16;
+    const std::uint8_t* qs = x + (five ? 48 : 16);
+    for (int group = 0; group < 4; ++group) {
+      for (int half = 0; half < 2; ++half) {
+        const auto [sc, m] = scale_min_k4(2 * group + half, scales);
+        const float d1 = d * sc;
+        const float m1 = dmin * m;
+        for (int l = 0; l < 32; ++l) {
+          int q = half == 0 ? qs[32 * group + l] & 0xF : qs[32 * group + l] >> 4;
+          if (five && (qh[l] >> (2 * group + half) & 1)) {
+            q += 16;
+          }
+          out.push_back(std::fma(d1, static_cast<float>(q), -m1));
+        }
+      }
+    }
+  }
+  return out;
 }
 
 TEST(GgmlDequantGpu, MatchesHost) {
@@ -61,24 +100,15 @@ TEST(GgmlDequantGpu, MatchesHost) {
     ASSERT_TRUE(cuda.copy_to_host(got.data(), out, got.size() * sizeof(float)).is_ok());
     ASSERT_TRUE(cuda.synchronize().is_ok());
 
-    std::size_t differ = 0;
-    std::size_t beyond = 0;
-    for (std::size_t i = 0; i < got.size(); ++i) {
-      if (std::memcmp(&got[i], &expected[i], sizeof(float)) == 0) {
-        continue;
-      }
-      ++differ;
-      // One rounding of a product no larger than the row's largest magnitude plus its min.
-      const std::size_t row = i / static_cast<std::size_t>(ref.cols);
-      const auto row_begin = expected.begin() + static_cast<std::ptrdiff_t>(row * ref.cols);
-      float row_max = 0.0f;
-      std::for_each(row_begin, row_begin + ref.cols,
-                    [&](float v) { row_max = std::max(row_max, std::fabs(v)); });
-      if (!may_fuse(ref.type) || std::fabs(got[i] - expected[i]) > 2 * row_max * 0x1p-23f) {
-        ++beyond;
-      }
+    if (ref.type == GgmlType::kQ4_K || ref.type == GgmlType::kQ5_K) {
+      expected = fused_k_quants(ref.blocks, ref.type);
     }
-    EXPECT_EQ(beyond, 0u) << differ << " of " << got.size() << " differ";
+    ASSERT_EQ(got.size(), expected.size());
+    std::size_t differ = 0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+      differ += std::memcmp(&got[i], &expected[i], sizeof(float)) != 0 ? 1 : 0;
+    }
+    EXPECT_EQ(differ, 0u) << "of " << got.size();
     arena.reset();
   }
 }

@@ -29,8 +29,9 @@ Status dequantize_int4(Backend& backend, const TensorView& out, const TensorView
 //   out     F32 [rows, cols]
 //
 // Both must be contiguous and on the backend's device. The host results equal ggml's CPU
-// dequantization bit for bit; CUDA runs llama.cpp's CUDA kernels, which may contract a multiply
-// and an add into one rounding where the host rounds twice (Q4_K and Q5_K mins).
+// dequantization bit for bit. CUDA computes what llama.cpp's CUDA kernels compute, which is the
+// same except for Q4_K and Q5_K: there d * q - m is one fused multiply-add, rounded once, where
+// the host rounds the product first.
 Status dequantize_ggml(Backend& backend, const TensorView& out, const TensorView& blocks,
                        GgmlType type);
 

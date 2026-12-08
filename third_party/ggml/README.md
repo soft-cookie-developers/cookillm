@@ -19,5 +19,6 @@ Adapted into cookiLLM's own sources, with a header naming the origin in each fil
   arithmetic in the same order.
 - src/kernels/cuda/ggml_dequant.cu: the device dequantize functions of
   ggml/src/ggml-cuda/dequantize.cuh and the launch shapes of convert.cu for the same types, with
-  the output fixed to float.
+  the output fixed to float. Q4_K and Q5_K write d * q - m as an explicit __fmaf_rn, which is what
+  llama.cpp's own build compiles those lines to.
 - src/kernels/cuda/ggml/ggml_common.cuh: get_scale_min_k4 from ggml/src/ggml-cuda/dequantize.cuh.

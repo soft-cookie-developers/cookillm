@@ -1,8 +1,11 @@
 // CUDA dequantization of ggml block formats to float. The per-type device functions and their
 // launch shapes are ported from ggml/src/ggml-cuda/dequantize.cuh and convert.cu of llama.cpp
 // (commit 7c02357), copyright the ggml authors, MIT License (see third_party/ggml/LICENSE), with
-// the output fixed to float. Each CUDA block expands one 256-element super-block; a row of blocks
-// in the tensor is a run of whole super-blocks, so the tensor is converted as one flat run.
+// the output fixed to float. Q4_K and Q5_K compute d * q - m as one fused multiply-add, written out
+// with __fmaf_rn: llama.cpp's build contracts those lines to FFMA (checked in the SASS of its
+// libggml-cuda.so), and writing it explicitly keeps our result from depending on nvcc's choice.
+// Each CUDA block expands one 256-element super-block; a row of blocks in the tensor is a run of
+// whole super-blocks, so the tensor is converted as one flat run.
 
 #include "core/cuda_check.hpp"
 #include "kernels/cuda/ggml/ggml_common.cuh"
@@ -46,8 +49,8 @@ __global__ void dequantize_q4_K(const block_q4_K* __restrict__ x, float* __restr
   const float d2 = dall * sc;
   const float m2 = dmin * m;
   for (int l = 0; l < n; ++l) {
-    y[l + 0] = d1 * (q[l] & 0xF) - m1;
-    y[l + 32] = d2 * (q[l] >> 4) - m2;
+    y[l + 0] = __fmaf_rn(d1, q[l] & 0xF, -m1);
+    y[l + 32] = __fmaf_rn(d2, q[l] >> 4, -m2);
   }
 }
 
@@ -71,11 +74,11 @@ __global__ void dequantize_q5_K(const block_q5_K* __restrict__ x, float* __restr
   const float d2 = dall * sc;
   const float m2 = dmin * m;
   std::uint8_t hm = 1 << (2 * il);
-  y[0] = d1 * ((ql[0] & 0xF) + (qh[0] & hm ? 16 : 0)) - m1;
-  y[1] = d1 * ((ql[1] & 0xF) + (qh[1] & hm ? 16 : 0)) - m1;
+  y[0] = __fmaf_rn(d1, (ql[0] & 0xF) + (qh[0] & hm ? 16 : 0), -m1);
+  y[1] = __fmaf_rn(d1, (ql[1] & 0xF) + (qh[1] & hm ? 16 : 0), -m1);
   hm <<= 1;
-  y[32] = d2 * ((ql[0] >> 4) + (qh[0] & hm ? 16 : 0)) - m2;
-  y[33] = d2 * ((ql[1] >> 4) + (qh[1] & hm ? 16 : 0)) - m2;
+  y[32] = __fmaf_rn(d2, (ql[0] >> 4) + (qh[0] & hm ? 16 : 0), -m2);
+  y[33] = __fmaf_rn(d2, (ql[1] >> 4) + (qh[1] & hm ? 16 : 0), -m2);
 }
 
 // 64 threads.
