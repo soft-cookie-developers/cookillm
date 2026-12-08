@@ -40,6 +40,9 @@ const char* usage() {
          "Log probabilities are the log softmax of the raw logits. Memory and timings go to\n"
          "stderr.\n"
          "\n"
+         "<model_dir> is a Hugging Face model directory, or the first shard of a Qwen4 GGUF\n"
+         "checkpoint (a path ending in .gguf).\n"
+         "\n"
          "  --top <k>            tokens printed per position (default 64)\n"
          "  --device cuda|host   where to run (default cuda)\n";
 }

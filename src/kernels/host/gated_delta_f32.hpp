@@ -1,0 +1,21 @@
+#pragma once
+
+// Host implementations of the float32 Gated DeltaNet steps. Arguments are already checked by
+// kernels/gated_delta_f32.cpp; the slot values are checked here, on the host.
+
+#include "core/status.hpp"
+#include "core/tensor_view.hpp"
+
+#include <cstdint>
+
+namespace cookillm::host {
+
+Status conv1d_silu_f32(const TensorView& out, const TensorView& in, const TensorView& state,
+                       const TensorView& weight, const TensorView& slots);
+
+Status gated_delta_step_f32(const TensorView& out, const TensorView& conv,
+                            const TensorView& beta_alpha, const TensorView& dt_bias,
+                            const TensorView& a, const TensorView& state, const TensorView& slots,
+                            std::int64_t key_heads, float eps);
+
+} // namespace cookillm::host

@@ -69,6 +69,23 @@ Status check_tensor(const Backend& backend, const TensorView& view, const char* 
   return Status::ok();
 }
 
+Status check_strided_rows(const Backend& backend, const TensorView& view, const char* kernel,
+                          const char* name, DType dtype, int rank) {
+  COOKILLM_RETURN_IF_ERROR(require_device(backend, view, name));
+  if (view.dtype() != dtype) {
+    return invalid(kernel, std::string(name) + " is " + std::string(dtype_name(view.dtype())) +
+                               ", expected " + std::string(dtype_name(dtype)));
+  }
+  if (view.rank() != rank) {
+    return invalid(kernel, std::string(name) + " has shape " + view.shape().to_string() +
+                               ", expected rank " + std::to_string(rank));
+  }
+  if (rank > 0 && view.shape()[rank - 1] > 1 && view.strides()[rank - 1] != 1) {
+    return invalid(kernel, std::string(name) + " must hold the values of each row adjacent");
+  }
+  return Status::ok();
+}
+
 Status unsupported(const char* kernel, const Backend& backend) {
   return invalid(kernel, "no implementation for " + std::string(device_name(backend.device())) +
                              " in this build");

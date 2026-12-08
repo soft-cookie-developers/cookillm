@@ -61,4 +61,32 @@ Status embed_int8(Backend& backend, const TensorView& out, const TensorView& ids
                             " in this build");
 }
 
+Status embed_bf16_f32(Backend& backend, const TensorView& out, const TensorView& ids,
+                      const TensorView& table) {
+  constexpr const char* kName = "embed_bf16_f32";
+  COOKILLM_RETURN_IF_ERROR(check_matrix(backend, out, kName, "out", DType::kF32));
+  COOKILLM_RETURN_IF_ERROR(check_matrix(backend, table, kName, "table", DType::kBF16));
+  COOKILLM_RETURN_IF_ERROR(require_device(backend, ids, "ids"));
+  if (ids.dtype() != DType::kI32 || ids.rank() != 1 || !ids.is_contiguous()) {
+    return invalid(kName, "ids must be a contiguous I32 vector");
+  }
+  COOKILLM_RETURN_IF_ERROR(
+      check_shape(out, Dims({ids.shape()[0], table.shape()[1]}), kName, "out"));
+  switch (backend.device()) {
+  case Device::kHost:
+    host::embed_bf16_f32(out, ids, table);
+    return Status::ok();
+  case Device::kCuda:
+#if COOKILLM_WITH_CUDA
+    return cuda::embed_bf16_f32(static_cast<CudaBackend&>(backend), out, ids, table);
+#else
+    break;
+#endif
+  case Device::kMetal:
+    break;
+  }
+  return invalid(kName, "no implementation for " + std::string(device_name(backend.device())) +
+                            " in this build");
+}
+
 } // namespace cookillm

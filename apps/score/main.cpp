@@ -2,9 +2,11 @@
 // and its reference continuation, for comparing the engine with recorded goldens.
 
 #include "../common/loaded_model.hpp"
+#include "../common/loaded_qwen4.hpp"
 #include "options.hpp"
 #include "runtime/generator.hpp"
 #include "runtime/logprobs.hpp"
+#include "runtime/qwen4_session.hpp"
 #include "runtime/sampler.hpp"
 
 #include <array>
@@ -34,47 +36,28 @@ Status print_top(int position, std::span<const float> logits, int top) {
   return Status::ok();
 }
 
-Status run(const cookillm::score::Options& options) {
-  std::unique_ptr<cookillm::apps::LoadedModel> loaded;
-  COOKILLM_ASSIGN_OR_RETURN(loaded,
-                            cookillm::apps::load_model_dir(options.model_dir, options.device));
-  const cookillm::Model& model = loaded->model;
+// Feeds the prompt to two sequences, then scores the reference continuation on the first and
+// decodes greedily on the second. Prints the top log probabilities and the greedy tokens.
+template <typename Session>
+Status score(Session& session, std::size_t vocab, double load_seconds,
+             const cookillm::score::Options& options) {
   const auto total = static_cast<int>(options.ids.size());
   const int continuation = total - options.prompt_tokens;
-
-  // What one sequence of this length needs, which is what serving it alone would take.
-  cookillm::GeneratorLimits single;
-  single.max_tokens = total;
-  const std::size_t weights = loaded->weights->used();
-  const std::size_t one_sequence = cookillm::Generator::memory_bytes(model, single);
-  std::fprintf(stderr,
-               "memory: %.2f GiB of weights + %.2f GiB of cache and workspace for one sequence "
-               "of %d tokens = %.2f GiB\n",
-               cookillm::apps::gib(weights), cookillm::apps::gib(one_sequence), total,
-               cookillm::apps::gib(weights + one_sequence));
-
-  cookillm::GeneratorLimits limits;
-  limits.max_seqs = 2;
-  limits.max_tokens = total;
-  Result<cookillm::Generator> made = cookillm::Generator::create(*loaded->backend, model, limits);
-  COOKILLM_RETURN_IF_ERROR(made.status());
-  cookillm::Generator generator = std::move(made).value();
   Result<cookillm::Sampler> made_sampler = cookillm::Sampler::create({});
   COOKILLM_RETURN_IF_ERROR(made_sampler.status());
   cookillm::Sampler greedy = std::move(made_sampler).value();
 
   int forced = 0;
   int free_running = 0;
-  COOKILLM_ASSIGN_OR_RETURN(forced, generator.add_sequence());
-  COOKILLM_ASSIGN_OR_RETURN(free_running, generator.add_sequence());
+  COOKILLM_ASSIGN_OR_RETURN(forced, session.add_sequence());
+  COOKILLM_ASSIGN_OR_RETURN(free_running, session.add_sequence());
   const std::array<int, 2> seqs = {forced, free_running};
-  const auto vocab = static_cast<std::size_t>(model.vocab());
 
   const auto prompt_start = std::chrono::steady_clock::now();
   std::vector<float> logits;
   for (int p = 0; p < options.prompt_tokens; ++p) {
     const std::array<std::int32_t, 2> ids = {options.ids[p], options.ids[p]};
-    COOKILLM_ASSIGN_OR_RETURN(logits, generator.step(seqs, ids));
+    COOKILLM_ASSIGN_OR_RETURN(logits, session.step(seqs, ids));
   }
   const double prompt_seconds = seconds_since(prompt_start);
 
@@ -88,7 +71,7 @@ Status run(const cookillm::score::Options& options) {
     generated.push_back(next);
     if (i + 1 < continuation) {
       const std::array<std::int32_t, 2> ids = {options.ids[options.prompt_tokens + i], next};
-      COOKILLM_ASSIGN_OR_RETURN(logits, generator.step(seqs, ids));
+      COOKILLM_ASSIGN_OR_RETURN(logits, session.step(seqs, ids));
     }
   }
   const double decode_seconds = seconds_since(decode_start);
@@ -100,12 +83,67 @@ Status run(const cookillm::score::Options& options) {
   std::printf("\n");
 
   std::fprintf(stderr, "loaded in %.1f s; prompt: %d steps of 2 sequences in %.2f s\n",
-               loaded->load_seconds, options.prompt_tokens, prompt_seconds);
+               load_seconds, options.prompt_tokens, prompt_seconds);
   if (continuation > 1) {
     std::fprintf(stderr, "continuation: %d steps of 2 sequences in %.2f s, %.2f steps/s\n",
                  continuation - 1, decode_seconds, (continuation - 1) / decode_seconds);
   }
   return Status::ok();
+}
+
+void print_memory(std::size_t weights, std::size_t one_sequence, int tokens) {
+  std::fprintf(stderr,
+               "memory: %.2f GiB of weights + %.2f GiB of cache and workspace for one sequence "
+               "of %d tokens = %.2f GiB\n",
+               cookillm::apps::gib(weights), cookillm::apps::gib(one_sequence), tokens,
+               cookillm::apps::gib(weights + one_sequence));
+}
+
+// A Qwen4 GGUF checkpoint, named by its first shard.
+Status run_qwen4(const cookillm::score::Options& options) {
+  std::unique_ptr<cookillm::apps::LoadedQwen4> loaded;
+  COOKILLM_ASSIGN_OR_RETURN(loaded, cookillm::apps::load_qwen4(options.model_dir, options.device));
+  const auto total = static_cast<int>(options.ids.size());
+  cookillm::Qwen4Limits single;
+  single.max_tokens = total;
+  print_memory(loaded->weights->used(), cookillm::Qwen4Session::memory_bytes(loaded->model, single),
+               total);
+  cookillm::Qwen4Limits limits;
+  limits.max_seqs = 2;
+  limits.max_tokens = total;
+  Result<cookillm::Qwen4Session> made =
+      cookillm::Qwen4Session::create(*loaded->backend, loaded->model, limits);
+  COOKILLM_RETURN_IF_ERROR(made.status());
+  cookillm::Qwen4Session session = std::move(made).value();
+  return score(session, static_cast<std::size_t>(loaded->model.vocab()), loaded->load_seconds,
+               options);
+}
+
+// A model directory in the Hugging Face layout.
+Status run_model_dir(const cookillm::score::Options& options) {
+  std::unique_ptr<cookillm::apps::LoadedModel> loaded;
+  COOKILLM_ASSIGN_OR_RETURN(loaded,
+                            cookillm::apps::load_model_dir(options.model_dir, options.device));
+  const cookillm::Model& model = loaded->model;
+  const auto total = static_cast<int>(options.ids.size());
+  // What one sequence of this length needs, which is what serving it alone would take.
+  cookillm::GeneratorLimits single;
+  single.max_tokens = total;
+  print_memory(loaded->weights->used(), cookillm::Generator::memory_bytes(model, single), total);
+  cookillm::GeneratorLimits limits;
+  limits.max_seqs = 2;
+  limits.max_tokens = total;
+  Result<cookillm::Generator> made = cookillm::Generator::create(*loaded->backend, model, limits);
+  COOKILLM_RETURN_IF_ERROR(made.status());
+  cookillm::Generator generator = std::move(made).value();
+  return score(generator, static_cast<std::size_t>(model.vocab()), loaded->load_seconds, options);
+}
+
+Status run(const cookillm::score::Options& options) {
+  if (options.model_dir.ends_with(".gguf")) {
+    return run_qwen4(options);
+  }
+  return run_model_dir(options);
 }
 
 } // namespace

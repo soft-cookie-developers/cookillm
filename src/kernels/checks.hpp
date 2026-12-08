@@ -23,6 +23,12 @@ Status check_matrix(const Backend& backend, const TensorView& view, const char* 
 Status check_rows(const Backend& backend, const TensorView& view, const char* kernel,
                   const char* name, DType dtype);
 
+// Ok when `view` is on the backend's device, has `dtype` and `rank`, and holds the values of its
+// last dimension adjacent (stride 1). The other dimensions may have any strides, for views of one
+// part of a wider tensor such as some heads of a projection.
+Status check_strided_rows(const Backend& backend, const TensorView& view, const char* kernel,
+                          const char* name, DType dtype, int rank);
+
 // Ok when `view` is on the backend's device, has `dtype` and `rank` and is contiguous.
 Status check_tensor(const Backend& backend, const TensorView& view, const char* kernel,
                     const char* name, DType dtype, int rank);

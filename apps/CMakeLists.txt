@@ -8,7 +8,8 @@ endif()
 add_library(cookillm_app_common STATIC
   common/device.cpp
   common/token_ids.cpp
-  common/loaded_model.cpp)
+  common/loaded_model.cpp
+  common/loaded_qwen4.cpp)
 target_link_libraries(cookillm_app_common
   PUBLIC cookillm_runtime
   PRIVATE cookillm_warnings)

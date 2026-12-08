@@ -3,9 +3,6 @@
 #include "core/allocator.hpp"
 #include "core/half.hpp"
 
-#include <algorithm>
-#include <array>
-#include <chrono>
 #include <string>
 
 namespace cookillm {
@@ -39,10 +36,6 @@ Result<TensorView> upload_i32(Backend& backend, DeviceArena& scratch,
   COOKILLM_ASSIGN_OR_RETURN(data, scratch.allocate(values.size() * 4));
   COOKILLM_RETURN_IF_ERROR(backend.copy_to_device(data, values.data(), values.size() * 4));
   return TensorView::contiguous(data, DType::kI32, shape, backend.device());
-}
-
-double seconds_since(std::chrono::steady_clock::time_point start) {
-  return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
 } // namespace
@@ -138,49 +131,7 @@ Result<std::vector<float>> Generator::step(std::span<const int> seqs,
 
 Result<Generation> Generator::generate(std::span<const std::int32_t> prompt,
                                        const GenerateOptions& options) {
-  if (prompt.empty()) {
-    return invalid("the prompt is empty");
-  }
-  Result<Sampler> made = Sampler::create(options.sampling);
-  COOKILLM_RETURN_IF_ERROR(made.status());
-  Sampler sampler = std::move(made).value();
-  int seq = 0;
-  COOKILLM_ASSIGN_OR_RETURN(seq, add_sequence());
-  const std::array<int, 1> seqs = {seq};
-
-  Generation generation;
-  const Status status = [&]() -> Status {
-    auto start = std::chrono::steady_clock::now();
-    std::vector<float> logits;
-    for (const std::int32_t id : prompt) {
-      COOKILLM_ASSIGN_OR_RETURN(logits, step(seqs, std::span<const std::int32_t>(&id, 1)));
-    }
-    generation.prompt_seconds = seconds_since(start);
-    start = std::chrono::steady_clock::now();
-    while (static_cast<int>(generation.tokens.size()) < options.max_new_tokens) {
-      std::int32_t next = 0;
-      COOKILLM_ASSIGN_OR_RETURN(next, sampler.sample(logits));
-      generation.tokens.push_back(next);
-      if (options.on_token) {
-        options.on_token(next);
-      }
-      if (std::find(options.stop_ids.begin(), options.stop_ids.end(), next) !=
-          options.stop_ids.end()) {
-        generation.stopped = true;
-        break;
-      }
-      if (static_cast<int>(generation.tokens.size()) == options.max_new_tokens) {
-        break;
-      }
-      COOKILLM_ASSIGN_OR_RETURN(logits, step(seqs, std::span<const std::int32_t>(&next, 1)));
-      ++generation.decode_steps;
-    }
-    generation.decode_seconds = seconds_since(start);
-    return Status::ok();
-  }();
-  COOKILLM_RETURN_IF_ERROR(remove_sequence(seq));
-  COOKILLM_RETURN_IF_ERROR(status);
-  return generation;
+  return generate_in(*this, prompt, options);
 }
 
 } // namespace cookillm
