@@ -4,6 +4,7 @@
 // matmul and for inspecting weights.
 
 #include "core/backend.hpp"
+#include "core/ggml_type.hpp"
 #include "core/status.hpp"
 #include "core/tensor_view.hpp"
 
@@ -21,5 +22,20 @@ namespace cookillm {
 // of 8.
 Status dequantize_int4(Backend& backend, const TensorView& out, const TensorView& packed,
                        const TensorView& scales, int group_size);
+
+// ggml block-quantized weights, as a GGUF file stores them, to F32:
+//
+//   blocks  U8 [rows, row_bytes]  each row is cols / ggml_block_size(type) blocks of `type`
+//   out     F32 [rows, cols]
+//
+// Both must be contiguous and on the backend's device. The host results equal ggml's CPU
+// dequantization bit for bit; CUDA runs llama.cpp's CUDA kernels, which may contract a multiply
+// and an add into one rounding where the host rounds twice (Q4_K and Q5_K mins).
+Status dequantize_ggml(Backend& backend, const TensorView& out, const TensorView& blocks,
+                       GgmlType type);
+
+// Whether dequantize_ggml handles `type`: the block formats in the Qwen4 GGUF checkpoint, Q8_0,
+// Q4_K, Q5_K, Q6_K, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS.
+bool dequantize_ggml_supports(GgmlType type);
 
 } // namespace cookillm
