@@ -133,21 +133,34 @@ protected:
 };
 
 TEST_F(Qwen4KernelsGpu, F32LinearOverBf16AndF32Weights) {
-  const std::int64_t n = 2, rows = 260, cols = 2048;
-  Buffer in = random({n, cols}, 1);
-  std::mt19937 rng(2);
-  std::normal_distribution<float> normal(0.0f, 0.05f);
-  std::vector<std::uint16_t> bits(static_cast<std::size_t>(rows * cols));
-  for (std::uint16_t& b : bits) {
-    b = float_to_bf16_bits(normal(rng));
-  }
-  Buffer bf16 = make(DType::kBF16, {rows, cols}, bits);
-  Buffer f32 = random({rows, cols}, 3, 0.05f);
-  for (Buffer* weight : {&bf16, &f32}) {
-    Buffer out = zeros({n, rows});
-    ASSERT_TRUE(f32_linear(cpu_, host(out), host(in), host(*weight)).is_ok());
-    ASSERT_TRUE(f32_linear(gpu_, device(out), device(in), device(*weight)).is_ok());
-    expect_close(out);
+  struct Shape {
+    std::int64_t n, rows, cols;
+  };
+  // Qwen4's products: the mixer down projection (rows shared by four warps), the router, the
+  // shared expert's one-row gate, the mixer up projection (a warp per row); then columns that rule
+  // out 16-byte loads, and every activation row count up to the limit.
+  const std::vector<Shape> shapes = {{2, 260, 2048}, {1, 256, 2048}, {3, 1, 2048},
+                                     {2, 8192, 256}, {5, 33, 37},    {8, 70, 1024},
+                                     {4, 17, 520},   {6, 9, 2048},   {7, 5, 64}};
+  std::uint32_t seed = 1;
+  for (const Shape& shape : shapes) {
+    SCOPED_TRACE(::testing::Message()
+                 << shape.n << " x [" << shape.rows << ", " << shape.cols << "]");
+    Buffer in = random({shape.n, shape.cols}, seed++);
+    std::mt19937 rng(seed++);
+    std::normal_distribution<float> normal(0.0f, 0.05f);
+    std::vector<std::uint16_t> bits(static_cast<std::size_t>(shape.rows * shape.cols));
+    for (std::uint16_t& b : bits) {
+      b = float_to_bf16_bits(normal(rng));
+    }
+    Buffer bf16 = make(DType::kBF16, {shape.rows, shape.cols}, bits);
+    Buffer f32 = random({shape.rows, shape.cols}, seed++, 0.05f);
+    for (Buffer* weight : {&bf16, &f32}) {
+      Buffer out = zeros({shape.n, shape.rows});
+      ASSERT_TRUE(f32_linear(cpu_, host(out), host(in), host(*weight)).is_ok());
+      ASSERT_TRUE(f32_linear(gpu_, device(out), device(in), device(*weight)).is_ok());
+      expect_close(out);
+    }
   }
 }
 
