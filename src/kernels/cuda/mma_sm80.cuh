@@ -48,6 +48,13 @@ __device__ inline void cp_async_16(void* shared, const void* global) {
                "l"(global));
 }
 
+// Copies 8 bytes from global to shared memory without waiting, through L1 (cp.async.cg takes
+// only 16). Both addresses must be 8-byte aligned.
+__device__ inline void cp_async_8(void* shared, const void* global) {
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(shared_address(shared)),
+               "l"(global));
+}
+
 __device__ inline void cp_async_commit() {
   asm volatile("cp.async.commit_group;\n" ::);
 }

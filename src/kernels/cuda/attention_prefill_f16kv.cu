@@ -203,19 +203,27 @@ __device__ inline void stage_entries(std::uint32_t* entries, const std::uint32_t
   }
 }
 
-// The cells of an f16 cache [slots, capacity, kv_heads, kDim]: one key/value head of one slot,
-// read with cp.async.
+// A Cells type reads one key/value head of one slot of the cache in two steps: fetch(raw, tile,
+// entries) starts copying a chunk's cells without waiting, and unpack(tile, raw), once those
+// copies have landed and the block has synchronised, writes them to `tile` ([kChunk][kDim],
+// swizzled float16). Without kStaged the type has no unpack: its fetch copies straight into the
+// tile.
+
+// The cells of an f16 cache [slots, capacity, kv_heads, kDim], copied straight into the tile.
 struct F16Cells {
   const __half* data;
   int kv_heads;
+
+  static constexpr bool kStaged = false;
+  static constexpr int kRawBytes = 16; // unused
 
   __device__ F16Cells of(std::int64_t slot, std::int64_t capacity, int group) const {
     return {data + (slot * capacity * kv_heads + group) * kDim, kv_heads};
   }
 
-  // Gathers the heads of a chunk's cells, `entries` in shared memory, into `tile`
-  // ([kChunk][kDim], swizzled): 16 bytes per copy, kChunk * kRowChunks copies over the block.
-  __device__ void gather(__half* tile, const std::uint32_t* entries) const {
+  // Copies the heads of a chunk's cells, `entries` in shared memory, into `tile`: 16 bytes per
+  // copy, kChunk * kRowChunks copies over the block.
+  __device__ void fetch(std::uint8_t*, __half* tile, const std::uint32_t* entries) const {
     constexpr int kCopies = kChunk * kRowChunks / kThreads;
     const std::int64_t cell_stride = static_cast<std::int64_t>(kv_heads) * kDim;
 #pragma unroll
@@ -230,33 +238,45 @@ struct F16Cells {
   }
 };
 
-// The cells of a q4_0 cache [slots, capacity, kv_heads, q4_0_bytes(kDim)] (kernels/q4_0.hpp),
-// dequantized to float16 as they are gathered: a piece of 8 values of block b is the low or high
-// nibbles of 8 of its bytes, each (q - 8) * d rounded once to float16, as llama.cpp's conversion
-// of a q4_0 cache to float16 rounds it. The loads are plain, so they finish before the gather
-// returns.
+// The cells of a q4_0 cache [slots, capacity, kv_heads, q4_0_bytes(kDim)] (kernels/q4_0.hpp).
+// fetch copies a chunk's heads as they are stored, kHeadBytes each, into `raw` in shared memory;
+// unpack dequantizes them to float16: a piece of 8 values of block b is the low or high nibbles
+// of 8 of its bytes, each (q - 8) * d rounded once to float16, as llama.cpp's conversion of a q4_0
+// cache to float16 rounds it.
 struct Q4Cells {
   const std::uint8_t* data;
   int kv_heads;
 
   static constexpr std::int64_t kHeadBytes = q4_0_bytes(kDim);
+  static constexpr bool kStaged = true;
+  static constexpr int kRawBytes = kChunk * static_cast<int>(kHeadBytes);
+  static constexpr int kPieces = static_cast<int>(kHeadBytes) / 8; // 8-byte copies of a head
+  static_assert(kHeadBytes % 8 == 0, "a head is whole 8-byte copies, each aligned");
 
   __device__ Q4Cells of(std::int64_t slot, std::int64_t capacity, int group) const {
     return {data + (slot * capacity * kv_heads + group) * kHeadBytes, kv_heads};
   }
 
-  __device__ void gather(__half* tile, const std::uint32_t* entries) const {
-    constexpr int kCopies = kChunk * kRowChunks / kThreads;
+  __device__ void fetch(std::uint8_t* raw, __half*, const std::uint32_t* entries) const {
     const std::int64_t cell_stride = static_cast<std::int64_t>(kv_heads) * kHeadBytes;
+    for (int i = static_cast<int>(threadIdx.x); i < kChunk * kPieces; i += kThreads) {
+      const int cell = i / kPieces;
+      const int piece = i % kPieces;
+      cp_async_8(raw + cell * kHeadBytes + piece * 8,
+                 data + static_cast<std::int64_t>(entries[cell] & kCellMask) * cell_stride +
+                     piece * 8);
+    }
+  }
+
+  __device__ void unpack(__half* tile, const std::uint8_t* raw) const {
+    constexpr int kCopies = kChunk * kRowChunks / kThreads;
 #pragma unroll
     for (int j = 0; j < kCopies; ++j) {
       const int i = static_cast<int>(threadIdx.x) + j * kThreads;
       const int cell = i / kRowChunks;
       const int piece = i % kRowChunks;
       const int part = piece % 4;
-      const std::uint8_t* block =
-          data + static_cast<std::int64_t>(entries[cell] & kCellMask) * cell_stride +
-          piece / 4 * kQ4_0BlockBytes;
+      const std::uint8_t* block = raw + cell * kHeadBytes + piece / 4 * kQ4_0BlockBytes;
       const float d = __half2float(*reinterpret_cast<const __half*>(block));
       const auto* bytes = reinterpret_cast<const std::uint16_t*>(block + 2 + (part % 2) * 8);
       const int shift = (part / 2) * 4;
@@ -284,6 +304,8 @@ __global__ void __launch_bounds__(kThreads, 2)
   __shared__ __align__(128) __half shared[kRows * kDim];
   // The entries of the chunk in use and of the next, staged a chunk ahead.
   __shared__ __align__(16) std::uint32_t staged[2][kChunk];
+  // The keys and the values of a chunk as the cache holds them, for a Cells type that unpacks.
+  __shared__ __align__(16) std::uint8_t raw[2][Cells::kRawBytes];
   __half* const k_tile = shared;
   __half* const v_tile = shared + kChunk * kDim;
 
@@ -342,22 +364,27 @@ __global__ void __launch_bounds__(kThreads, 2)
   float sum_high = 0.0f;
 
   // The pipeline: the values of a chunk load while its scores are computed, and the keys of the
-  // next chunk with the entries of the one after while its values are summed.
+  // next chunk with the entries of the one after while its values are summed. A Cells type that
+  // unpacks does so once its copies have landed, just before the tile is used.
   stage_entries(staged[0], list, 0, chunks);
   cp_async_commit();
   cp_async_wait<0>();
   __syncthreads();
   if (chunks > 0) {
-    k_cells.gather(k_tile, staged[0]);
+    k_cells.fetch(raw[0], k_tile, staged[0]);
   }
   stage_entries(staged[1], list, 1, chunks);
   cp_async_commit();
   for (int chunk = 0; chunk < chunks; ++chunk) {
     const std::uint32_t* entries = staged[chunk % 2];
-    v_cells.gather(v_tile, entries);
+    v_cells.fetch(raw[1], v_tile, entries);
     cp_async_commit();
     cp_async_wait<1>();
     __syncthreads();
+    if constexpr (Cells::kStaged) {
+      k_cells.unpack(k_tile, raw[0]);
+      __syncthreads();
+    }
 
     // Scores: 4 tiles of 8 cells.
     float s[4][4];
@@ -434,12 +461,16 @@ __global__ void __launch_bounds__(kThreads, 2)
 
     __syncthreads();
     if (chunk + 1 < chunks) {
-      k_cells.gather(k_tile, staged[(chunk + 1) % 2]);
+      k_cells.fetch(raw[0], k_tile, staged[(chunk + 1) % 2]);
     }
     stage_entries(staged[chunk % 2], list, chunk + 2, chunks);
     cp_async_commit();
     cp_async_wait<1>();
     __syncthreads();
+    if constexpr (Cells::kStaged) {
+      v_cells.unpack(v_tile, raw[1]);
+      __syncthreads();
+    }
 
     // acc += weights . values: 2 slices of 16 cells, 16 pairs of 8-value tiles.
 #pragma unroll
