@@ -4,6 +4,8 @@
 #include "kernels/attention_prefill_f16kv.hpp"
 #include "kernels/f32_activation.hpp"
 #include "kernels/f32_norm_rope.hpp"
+#include "kernels/kv_q4_0.hpp"
+#include "kernels/q4_0.hpp"
 #include "kernels/qsa_indexer.hpp"
 #include "model/qwen4/state.hpp"
 
@@ -67,33 +69,45 @@ Result<Attention> load_attention(Backend& backend, DeviceArena& arena,
 
 namespace {
 
-Dims cache_shape(const Config& config, std::int64_t slots, std::int64_t capacity) {
-  return Dims({slots, capacity, config.kv_heads, config.head_dim});
+DType cache_dtype(KvFormat format) {
+  return format == KvFormat::kQ4_0 ? DType::kU8 : DType::kF16;
 }
 
-Dims index_shape(const Config& config, std::int64_t slots, std::int64_t capacity) {
-  return Dims({slots, capacity, 2, config.indexer_dim});
+// The last dimension of a cache of `values` values per key or head: values, or their q4_0 bytes.
+std::int64_t cache_width(KvFormat format, std::int64_t values) {
+  return format == KvFormat::kQ4_0 ? q4_0_bytes(values) : values;
+}
+
+Dims cache_shape(const Config& config, std::int64_t slots, std::int64_t capacity, KvFormat format) {
+  return Dims({slots, capacity, config.kv_heads, cache_width(format, config.head_dim)});
+}
+
+Dims index_shape(const Config& config, std::int64_t slots, std::int64_t capacity, KvFormat format) {
+  return Dims({slots, capacity, 2, cache_width(format, config.indexer_dim)});
 }
 
 } // namespace
 
 Result<AttentionCache> create_attention_cache(Backend& backend, DeviceArena& arena,
                                               const Config& config, std::int64_t slots,
-                                              std::int64_t capacity) {
+                                              std::int64_t capacity, KvFormat format) {
   // A sequence reads only the positions it wrote, so the cache needs no zeroing.
+  const DType dtype = cache_dtype(format);
   AttentionCache c;
   COOKILLM_ASSIGN_OR_RETURN(
-      c.k, allocate(backend, arena, DType::kF16, cache_shape(config, slots, capacity)));
+      c.k, allocate(backend, arena, dtype, cache_shape(config, slots, capacity, format)));
   COOKILLM_ASSIGN_OR_RETURN(
-      c.v, allocate(backend, arena, DType::kF16, cache_shape(config, slots, capacity)));
+      c.v, allocate(backend, arena, dtype, cache_shape(config, slots, capacity, format)));
   COOKILLM_ASSIGN_OR_RETURN(
-      c.index, allocate(backend, arena, DType::kF16, index_shape(config, slots, capacity)));
+      c.index, allocate(backend, arena, dtype, index_shape(config, slots, capacity, format)));
   return c;
 }
 
-std::size_t attention_cache_bytes(const Config& config, std::int64_t slots, std::int64_t capacity) {
-  return 2 * aligned_bytes(DType::kF16, cache_shape(config, slots, capacity)) +
-         aligned_bytes(DType::kF16, index_shape(config, slots, capacity));
+std::size_t attention_cache_bytes(const Config& config, std::int64_t slots, std::int64_t capacity,
+                                  KvFormat format) {
+  const DType dtype = cache_dtype(format);
+  return 2 * aligned_bytes(dtype, cache_shape(config, slots, capacity, format)) +
+         aligned_bytes(dtype, index_shape(config, slots, capacity, format));
 }
 
 namespace {
@@ -188,8 +202,15 @@ Status attention_decode(Backend& backend, DeviceArena& scratch, const TensorView
     COOKILLM_RETURN_IF_ERROR(rms_norm_rope_f32(backend, k, k_raw, layer.k_norm, config.rms_eps,
                                                step.positions, config.rotary_dim,
                                                config.rope_base));
-    COOKILLM_RETURN_IF_ERROR(
-        write_kv_f16(backend, cache.k, cache.v, k, v, step.slots, step.positions));
+    const bool q4 = cache.k.dtype() == DType::kU8;
+    if (q4) {
+      COOKILLM_RETURN_IF_ERROR(rotate_heads_f32(backend, q, key_rotation_block(d)));
+      COOKILLM_RETURN_IF_ERROR(
+          write_kv_q4_0(backend, cache.k, cache.v, k, v, step.slots, step.positions));
+    } else {
+      COOKILLM_RETURN_IF_ERROR(
+          write_kv_f16(backend, cache.k, cache.v, k, v, step.slots, step.positions));
+    }
 
     TensorView attended;
     COOKILLM_ASSIGN_OR_RETURN(attended, allocate(backend, scratch, DType::kF32, heads));
@@ -215,8 +236,9 @@ Status attention_decode(Backend& backend, DeviceArena& scratch, const TensorView
       COOKILLM_ASSIGN_OR_RETURN(rows_selected, selected.narrow(0, start, count));
       COOKILLM_ASSIGN_OR_RETURN(rows_counts, counts.narrow(0, start, count));
       if (!run) {
-        return attention_decode_f16kv(backend, rows_out, rows_q, cache.k, cache.v, rows_slots,
-                                      rows_positions, scale, workspace, rows_selected, rows_counts);
+        return (q4 ? attention_decode_q4kv : attention_decode_f16kv)(
+            backend, rows_out, rows_q, cache.k, cache.v, rows_slots, rows_positions, scale,
+            workspace, rows_selected, rows_counts);
       }
       const DeviceArena::Mark run_start = scratch.mark();
       const Status run_status = [&]() -> Status {
@@ -225,8 +247,9 @@ Status attention_decode(Backend& backend, DeviceArena& scratch, const TensorView
         TensorView run_workspace;
         COOKILLM_ASSIGN_OR_RETURN(run_workspace,
                                   allocate(backend, scratch, DType::kU8, Dims({bytes})));
-        return attention_prefill_f16kv(backend, rows_out, rows_q, cache.k, cache.v, rows_slots,
-                                       rows_selected, rows_counts, scale, run_workspace);
+        return (q4 ? attention_prefill_q4kv : attention_prefill_f16kv)(
+            backend, rows_out, rows_q, cache.k, cache.v, rows_slots, rows_selected, rows_counts,
+            scale, run_workspace);
       }();
       COOKILLM_RETURN_IF_ERROR(scratch.release_to(run_start));
       return run_status;
@@ -240,6 +263,9 @@ Status attention_decode(Backend& backend, DeviceArena& scratch, const TensorView
       }
     }
     COOKILLM_RETURN_IF_ERROR(attend(next, n - next, false));
+    if (q4) {
+      COOKILLM_RETURN_IF_ERROR(rotate_heads_f32(backend, attended, kValueRotationBlock));
+    }
     COOKILLM_RETURN_IF_ERROR(sigmoid_mul_f32(backend, attended, attended, gate));
     TensorView flat;
     COOKILLM_ASSIGN_OR_RETURN(flat, TensorView::contiguous(attended.data(), DType::kF32,

@@ -25,4 +25,15 @@ Result<std::unique_ptr<LoadedQwen4>> load_qwen4(const std::string& first_shard,
   return loaded;
 }
 
+Result<qwen4::KvFormat> parse_kv_format(std::string_view text) {
+  if (text == "f16") {
+    return qwen4::KvFormat::kF16;
+  }
+  if (text == "q4_0") {
+    return qwen4::KvFormat::kQ4_0;
+  }
+  return Status(StatusCode::kInvalidArgument,
+                "cache format \"" + std::string(text) + "\" is not f16 or q4_0");
+}
+
 } // namespace cookillm::apps

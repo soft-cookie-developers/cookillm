@@ -44,11 +44,17 @@ struct Attention {
   bool prefill = false; // the backend runs attention_prefill_f16kv for these heads
 };
 
-// The f16 key and value cache, and the indexer's raw and pooled keys, per sequence slot.
+// How the key and value cache and the indexer cache hold their values: float16, or llama.cpp's
+// q4_0 blocks (kernels/kv_q4_0.hpp), whose keys and values are turned by a Walsh-Hadamard
+// transform before rounding.
+enum class KvFormat { kF16, kQ4_0 };
+
+// The key and value cache, and the indexer's raw and pooled keys, per sequence slot. A U8 cache is
+// q4_0.
 struct AttentionCache {
-  TensorView k;     // F16 [slots, capacity, kv_heads, head_dim]
-  TensorView v;     // F16 [slots, capacity, kv_heads, head_dim]
-  TensorView index; // F16 [slots, capacity, 2, indexer_dim]
+  TensorView k;     // F16 [slots, capacity, kv_heads, head_dim] or U8 [.., q4_0_bytes(head_dim)]
+  TensorView v;     // as k
+  TensorView index; // F16 [slots, capacity, 2, indexer_dim] or U8 [.., q4_0_bytes(indexer_dim)]
 };
 
 // Scratch bytes attention_decode() takes per row beyond the main attention's, for a cache of
@@ -65,13 +71,16 @@ Result<Attention> load_attention(Backend& backend, DeviceArena& arena,
 
 Result<AttentionCache> create_attention_cache(Backend& backend, DeviceArena& arena,
                                               const Config& config, std::int64_t slots,
-                                              std::int64_t capacity);
+                                              std::int64_t capacity, KvFormat format);
 
-std::size_t attention_cache_bytes(const Config& config, std::int64_t slots, std::int64_t capacity);
+std::size_t attention_cache_bytes(const Config& config, std::int64_t slots, std::int64_t capacity,
+                                  KvFormat format);
 
 // out (F32 [n, hidden]) = the block applied to x (F32 [n, hidden]); `q8` is x's q8_1 form. Writes
 // each token's key and value at its position first. Where layer.prefill, the step's long runs
-// attend by attention_prefill_f16kv, a run at a time, and its other rows row by row.
+// attend by attention_prefill_f16kv (or _q4kv), a run at a time, and its other rows row by row.
+// Over a q4_0 cache the queries are turned as the keys are, and the result turned back as the
+// values were, before the gate.
 Status attention_decode(Backend& backend, DeviceArena& scratch, const TensorView& out,
                         const TensorView& x, const TensorView& q8, const Attention& layer,
                         const AttentionCache& cache, const Step& step, const Config& config);

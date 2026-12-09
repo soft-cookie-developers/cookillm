@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace cookillm::apps {
 
@@ -30,5 +31,8 @@ struct LoadedQwen4 {
 // model points into the weights arena and the checkpoint's mapping.
 Result<std::unique_ptr<LoadedQwen4>> load_qwen4(const std::string& first_shard,
                                                 DeviceChoice device);
+
+// The attention cache format a --kv flag names: f16 or q4_0.
+Result<qwen4::KvFormat> parse_kv_format(std::string_view text);
 
 } // namespace cookillm::apps
