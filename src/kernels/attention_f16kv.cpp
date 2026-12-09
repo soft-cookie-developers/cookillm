@@ -74,7 +74,8 @@ std::int64_t attention_decode_workspace_bytes(std::int64_t n, std::int64_t heads
 Status attention_decode_f16kv(Backend& backend, const TensorView& out, const TensorView& q,
                               const TensorView& k_cache, const TensorView& v_cache,
                               const TensorView& slots, const TensorView& positions, float scale,
-                              const TensorView& workspace) {
+                              const TensorView& workspace, const TensorView& selected,
+                              const TensorView& counts) {
   constexpr const char* kName = "attention_decode_f16kv";
   COOKILLM_RETURN_IF_ERROR(check_caches(backend, k_cache, v_cache, kName));
   COOKILLM_RETURN_IF_ERROR(check_tensor(backend, q, kName, "q", DType::kF32, 3));
@@ -102,13 +103,22 @@ Status attention_decode_f16kv(Backend& backend, const TensorView& out, const Ten
                               " bytes, 4-byte aligned; it has " +
                               std::to_string(workspace.shape()[0]));
   }
+  if (selected.rank() != 0 || counts.rank() != 0) {
+    COOKILLM_RETURN_IF_ERROR(check_tensor(backend, selected, kName, "selected", DType::kI32, 2));
+    COOKILLM_RETURN_IF_ERROR(check_tensor(backend, counts, kName, "counts", DType::kI32, 1));
+    COOKILLM_RETURN_IF_ERROR(
+        check_shape(selected, Dims({n, selected.shape()[1]}), kName, "selected"));
+    COOKILLM_RETURN_IF_ERROR(check_shape(counts, Dims({n}), kName, "counts"));
+  }
   switch (backend.device()) {
   case Device::kHost:
-    return host::attention_decode_f16kv(out, q, k_cache, v_cache, slots, positions, scale);
+    return host::attention_decode_f16kv(out, q, k_cache, v_cache, slots, positions, scale, selected,
+                                        counts);
   case Device::kCuda:
 #if COOKILLM_WITH_CUDA
     return cuda::attention_decode_f16kv(static_cast<CudaBackend&>(backend), out, q, k_cache,
-                                        v_cache, slots, positions, scale, workspace);
+                                        v_cache, slots, positions, scale, workspace, selected,
+                                        counts);
 #else
     break;
 #endif

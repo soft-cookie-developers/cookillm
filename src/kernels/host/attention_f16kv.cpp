@@ -44,7 +44,8 @@ Status write_kv_f16(const TensorView& k_cache, const TensorView& v_cache, const 
 
 Status attention_decode_f16kv(const TensorView& out, const TensorView& q, const TensorView& k_cache,
                               const TensorView& v_cache, const TensorView& slots,
-                              const TensorView& positions, float scale) {
+                              const TensorView& positions, float scale, const TensorView& selected,
+                              const TensorView& counts) {
   const std::int64_t n = q.shape()[0];
   const std::int64_t heads = q.shape()[1];
   const std::int64_t dim = q.shape()[2];
@@ -59,18 +60,43 @@ Status attention_decode_f16kv(const TensorView& out, const TensorView& q, const 
   auto* y = static_cast<float*>(out.data());
   for (std::int64_t t = 0; t < n; ++t) {
     COOKILLM_RETURN_IF_ERROR(check_row(slot_ids[t], pos[t], k_cache));
-    const std::int64_t length = pos[t] + 1;
+    // The positions read: 0 to pos, or the row's selected positions.
+    std::vector<std::int64_t> read;
+    if (selected.rank() != 0) {
+      const std::int64_t width = selected.shape()[1];
+      const auto* picks = static_cast<const std::int32_t*>(selected.data()) + t * width;
+      const std::int32_t count = static_cast<const std::int32_t*>(counts.data())[t];
+      if (count < 0 || count > width) {
+        return Status(StatusCode::kInvalidArgument,
+                      "row " + std::to_string(t) + " selects " + std::to_string(count) +
+                          " positions, outside 0 to " + std::to_string(width));
+      }
+      read.assign(picks, picks + count);
+      for (const std::int64_t p : read) {
+        if (p < 0 || p > pos[t]) {
+          return Status(StatusCode::kInvalidArgument,
+                        "row " + std::to_string(t) + " selects position " + std::to_string(p) +
+                            ", past its own " + std::to_string(pos[t]));
+        }
+      }
+    } else {
+      for (std::int64_t p = 0; p <= pos[t]; ++p) {
+        read.push_back(p);
+      }
+    }
+    const auto length = static_cast<std::int64_t>(read.size());
     std::vector<float> scores(static_cast<std::size_t>(length));
     for (std::int64_t h = 0; h < heads; ++h) {
       const float* qh = query + (t * heads + h) * dim;
       const std::int64_t kvh = h / group;
-      for (std::int64_t p = 0; p < length; ++p) {
+      for (std::int64_t k = 0; k < length; ++k) {
+        const std::int64_t p = read[static_cast<std::size_t>(k)];
         const std::uint16_t* kp = keys + ((slot_ids[t] * capacity + p) * kv_heads + kvh) * dim;
         float dot = 0.0f;
         for (std::int64_t i = 0; i < dim; ++i) {
           dot += qh[i] * f16_bits_to_float(kp[i]);
         }
-        scores[static_cast<std::size_t>(p)] = dot * scale;
+        scores[static_cast<std::size_t>(k)] = dot * scale;
       }
       const float max = *std::max_element(scores.begin(), scores.end());
       float sum = 0.0f;
@@ -81,9 +107,10 @@ Status attention_decode_f16kv(const TensorView& out, const TensorView& q, const 
       float* yh = y + (t * heads + h) * dim;
       for (std::int64_t i = 0; i < dim; ++i) {
         float acc = 0.0f;
-        for (std::int64_t p = 0; p < length; ++p) {
+        for (std::int64_t k = 0; k < length; ++k) {
+          const std::int64_t p = read[static_cast<std::size_t>(k)];
           const std::uint16_t* vp = values + ((slot_ids[t] * capacity + p) * kv_heads + kvh) * dim;
-          acc += scores[static_cast<std::size_t>(p)] * f16_bits_to_float(vp[i]);
+          acc += scores[static_cast<std::size_t>(k)] * f16_bits_to_float(vp[i]);
         }
         yh[i] = acc / sum;
       }

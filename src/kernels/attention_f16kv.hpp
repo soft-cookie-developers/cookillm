@@ -41,11 +41,17 @@ std::int64_t attention_decode_workspace_bytes(std::int64_t n, std::int64_t heads
 //   out        F32 [n, heads, head_dim], contiguous
 //   workspace  U8 [attention_decode_workspace_bytes(n, heads, head_dim)] or more, on the
 //              backend's device and 4-byte aligned; its contents are scratch
+//   selected   I32 [n, width] and counts I32 [n], or two empty views: when given, row t reads only
+//              the counts[t] positions selected[t][0 .. counts[t]), each at most positions[t] and
+//              counts[t] at most width (a sparse attention's selection), instead of 0 to
+//              positions[t]
 //
 // head_dim is a multiple of 32 and at most kMaxAttentionHeadDim.
 Status attention_decode_f16kv(Backend& backend, const TensorView& out, const TensorView& q,
                               const TensorView& k_cache, const TensorView& v_cache,
                               const TensorView& slots, const TensorView& positions, float scale,
-                              const TensorView& workspace);
+                              const TensorView& workspace,
+                              const TensorView& selected = TensorView(),
+                              const TensorView& counts = TensorView());
 
 } // namespace cookillm

@@ -28,8 +28,8 @@ std::size_t loaded_bytes(const GgufTensorInfo& info, const Config& config) {
     const std::size_t dot = name.find('.', 4);
     const int layer = std::stoi(std::string(name.substr(4, dot - 4)));
     const std::string_view rest = name.substr(dot + 1);
-    // The multi-token prediction block and the indexer are not loaded.
-    if (layer >= config.layers || rest.starts_with("indexer.")) {
+    // The multi-token prediction block is not loaded.
+    if (layer >= config.layers) {
       return 0;
     }
     if (rest.starts_with("ple_") && config.ngram.layer != layer) {
@@ -163,7 +163,7 @@ Status clear_slot(Backend& backend, const Cache& cache, std::int64_t slot) {
   return Status::ok();
 }
 
-std::size_t scratch_bytes(const Config& config, std::int64_t n) {
+std::size_t scratch_bytes(const Config& config, std::int64_t n, std::int64_t capacity) {
   // A bound on what the largest block holds at once: the mixer's normed streams and gate, or the
   // experts' gate, up and down outputs with their q8_1 forms, each a few times the
   // hyper-connection width per token, with an allocation's alignment for each of the few dozen
@@ -180,7 +180,8 @@ std::size_t scratch_bytes(const Config& config, std::int64_t n) {
       static_cast<std::size_t>(attention_decode_workspace_bytes(1, config.heads, config.head_dim));
   const std::size_t normed =
       hc_width * sizeof(float) + hc_width / 32 * static_cast<std::size_t>(kQ8_1BlockBytes);
-  return static_cast<std::size_t>(n) * (per_row + attention_workspace + normed) +
+  return static_cast<std::size_t>(n) *
+             (per_row + attention_workspace + normed + indexer_scratch_bytes(config, capacity)) +
          64 * kAllocationAlignment;
 }
 
@@ -194,10 +195,6 @@ Result<HostStep> prepare_step(std::span<const StepRow> rows, const Model& model,
     }
     if (row.position < 0 || row.position >= cache.capacity) {
       return invalid("position " + std::to_string(row.position) + " is outside the cache");
-    }
-    if (row.position >= max_dense_tokens(config)) {
-      return invalid("position " + std::to_string(row.position) +
-                     " is past the tokens attention reads without the indexer selection");
     }
     if (row.token < 0 || row.token >= model.vocab()) {
       return invalid("token " + std::to_string(row.token) + " is outside the vocabulary");

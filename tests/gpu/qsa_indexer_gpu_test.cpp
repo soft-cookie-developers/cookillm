@@ -1,0 +1,227 @@
+// The QSA indexer on the GPU against the host kernels, which tests/kernels/qsa_indexer_test.cpp
+// checks against direct statements of llama.cpp's computation. Raw keys are copies and must be
+// equal; pooled keys go through a norm and a rotation and must agree to an f16 ulp or two. The
+// selection must be equal: the GPU and the host score the blocks with the same operations in the
+// same order. Built only with COOKILLM_GPU_TESTS and labelled "gpu".
+
+#include "core/cuda_backend.hpp"
+#include "core/device_arena.hpp"
+#include "core/half.hpp"
+#include "core/host_backend.hpp"
+#include "kernels/attention_f16kv.hpp"
+#include "kernels/qsa_indexer.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <random>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+namespace cookillm {
+namespace {
+
+constexpr std::int64_t kDim = kQsaIndexerDim;
+constexpr int kRatio = 4;
+
+class QsaIndexerGpu : public ::testing::Test {
+protected:
+  template <typename T>
+  TensorView device_copy(const std::vector<T>& values, DType dtype, Dims shape) {
+    void* data = arena_.allocate(values.size() * sizeof(T)).value();
+    EXPECT_TRUE(gpu_.copy_to_device(data, values.data(), values.size() * sizeof(T)).is_ok());
+    EXPECT_TRUE(gpu_.synchronize().is_ok());
+    return TensorView::contiguous(data, dtype, shape, Device::kCuda).value();
+  }
+
+  template <typename T> std::vector<T> host_copy(const TensorView& view) {
+    std::vector<T> values(static_cast<std::size_t>(view.numel()));
+    EXPECT_TRUE(gpu_.copy_to_host(values.data(), view.data(), values.size() * sizeof(T)).is_ok());
+    EXPECT_TRUE(gpu_.synchronize().is_ok());
+    return values;
+  }
+
+  template <typename T>
+  static TensorView host_view(std::vector<T>& values, DType dtype, Dims shape) {
+    return TensorView::contiguous(values.data(), dtype, shape, Device::kHost).value();
+  }
+
+  static std::vector<float> random_values(std::size_t count, std::uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<float> values(count);
+    for (float& v : values) {
+      v = normal(rng);
+    }
+    return values;
+  }
+
+  HostBackend cpu_;
+  CudaBackend gpu_ = CudaBackend::create().value();
+  DeviceArena arena_ = DeviceArena::create(gpu_.allocator(), std::size_t{256} << 20).value();
+};
+
+// Two slots written token by token for 37 steps, so blocks complete at different steps per slot.
+TEST_F(QsaIndexerGpu, WritesAndPoolsKeysAsTheHostDoes) {
+  const std::int64_t slots = 2, capacity = 38, rotary = 64;
+  const Dims shape({slots, capacity, 2, kDim});
+  std::vector<std::uint16_t> host_cache(static_cast<std::size_t>(shape.product()), 0);
+  const TensorView device_cache = device_copy(host_cache, DType::kF16, shape);
+  std::vector<float> norm = random_values(kDim, 1);
+  const TensorView device_norm = device_copy(norm, DType::kF32, Dims({1, kDim}));
+  std::vector<std::int32_t> slot_ids = {1, 0};
+  const TensorView device_slots = device_copy(slot_ids, DType::kI32, Dims({2}));
+  for (std::int32_t step = 0; step < 37; ++step) {
+    std::vector<std::int32_t> positions = {step, std::max(0, step - 3)};
+    if (step > 0 && step < 3) {
+      continue; // slot 0 waits, then starts at position 0 on step 3
+    }
+    std::vector<float> keys = random_values(2 * kDim, 100 + step);
+    ASSERT_TRUE(qsa_write_keys(cpu_, host_view(host_cache, DType::kF16, shape),
+                               host_view(keys, DType::kF32, Dims({2, kDim})),
+                               host_view(slot_ids, DType::kI32, Dims({2})),
+                               host_view(positions, DType::kI32, Dims({2})),
+                               host_view(norm, DType::kF32, Dims({1, kDim})), 1e-6f, kRatio, rotary,
+                               1e7f)
+                    .is_ok());
+    ASSERT_TRUE(qsa_write_keys(gpu_, device_cache, device_copy(keys, DType::kF32, Dims({2, kDim})),
+                               device_slots, device_copy(positions, DType::kI32, Dims({2})),
+                               device_norm, 1e-6f, kRatio, rotary, 1e7f)
+                    .is_ok());
+  }
+  const std::vector<std::uint16_t> got = host_copy<std::uint16_t>(device_cache);
+  for (std::size_t row = 0; row < got.size() / kDim; ++row) {
+    for (std::int64_t i = 0; i < kDim; ++i) {
+      const std::size_t at = row * kDim + static_cast<std::size_t>(i);
+      if (row % 2 == 0) {
+        ASSERT_EQ(got[at], host_cache[at]) << "raw row " << row / 2 << " value " << i;
+      } else {
+        const float want = f16_bits_to_float(host_cache[at]);
+        ASSERT_NEAR(f16_bits_to_float(got[at]), want, 2e-3f * std::abs(want) + 1e-6f)
+            << "pooled row " << row / 2 << " value " << i;
+      }
+    }
+  }
+}
+
+// Random pooled keys with groups of equal keys, so the cut falls among equal scores, at positions
+// that read every position, just past the budget, and far past it.
+TEST_F(QsaIndexerGpu, SelectsTheSameBlocksAsTheHost) {
+  const std::int64_t slots = 2, capacity = 8192, heads = 4, top_k = 2048;
+  const Dims shape({slots, capacity, 2, kDim});
+  std::vector<std::uint16_t> cache(static_cast<std::size_t>(shape.product()));
+  const std::vector<float> keys = random_values(cache.size(), 7);
+  for (std::size_t i = 0; i < cache.size(); ++i) {
+    cache[i] = float_to_f16_bits(keys[i]);
+  }
+  // Every fourth block of slot 1 shares the pooled key of its predecessor.
+  for (std::int64_t b = 1; b < capacity / kRatio; b += 4) {
+    const std::int64_t from = ((capacity + (b - 1) * kRatio + kRatio - 1) * 2 + 1) * kDim;
+    const std::int64_t to = ((capacity + b * kRatio + kRatio - 1) * 2 + 1) * kDim;
+    std::copy_n(cache.begin() + from, kDim, cache.begin() + to);
+  }
+  const TensorView device_cache = device_copy(cache, DType::kF16, shape);
+  const std::int64_t width = qsa_selection_width(top_k, kRatio);
+  for (const auto& [p0, p1] : {std::pair{2050, 2050}, std::pair{2051, 2052}, std::pair{4099, 8191},
+                               std::pair{6000, 5003}}) {
+    SCOPED_TRACE("positions " + std::to_string(p0) + ", " + std::to_string(p1));
+    std::vector<std::int32_t> slot_ids = {0, 1};
+    std::vector<std::int32_t> positions = {p0, p1};
+    std::vector<float> q = random_values(2 * heads * kDim, 50 + p0);
+    std::vector<std::int32_t> want(static_cast<std::size_t>(2 * width), -1);
+    std::vector<std::int32_t> want_counts(2);
+    std::vector<std::uint8_t> host_workspace(
+        static_cast<std::size_t>(qsa_select_workspace_bytes(2, capacity, kRatio)));
+    ASSERT_TRUE(qsa_select(cpu_, host_view(want, DType::kI32, Dims({2, width})),
+                           host_view(want_counts, DType::kI32, Dims({2})),
+                           host_view(q, DType::kF32, Dims({2, heads, kDim})),
+                           host_view(cache, DType::kF16, shape),
+                           host_view(slot_ids, DType::kI32, Dims({2})),
+                           host_view(positions, DType::kI32, Dims({2})), kRatio, top_k,
+                           1.0f / std::sqrt(128.0f),
+                           host_view(host_workspace, DType::kU8,
+                                     Dims({static_cast<std::int64_t>(host_workspace.size())})))
+                    .is_ok());
+    std::vector<std::int32_t> none(static_cast<std::size_t>(2 * width), -1);
+    const TensorView selected = device_copy(none, DType::kI32, Dims({2, width}));
+    const TensorView counts = device_copy(std::vector<std::int32_t>(2), DType::kI32, Dims({2}));
+    const TensorView workspace = device_copy(
+        host_workspace, DType::kU8, Dims({static_cast<std::int64_t>(host_workspace.size())}));
+    ASSERT_TRUE(qsa_select(gpu_, selected, counts,
+                           device_copy(q, DType::kF32, Dims({2, heads, kDim})), device_cache,
+                           device_copy(slot_ids, DType::kI32, Dims({2})),
+                           device_copy(positions, DType::kI32, Dims({2})), kRatio, top_k,
+                           1.0f / std::sqrt(128.0f), workspace)
+                    .is_ok());
+    const std::vector<std::int32_t> got_counts = host_copy<std::int32_t>(counts);
+    ASSERT_EQ(got_counts, want_counts);
+    const std::vector<std::int32_t> got = host_copy<std::int32_t>(selected);
+    for (std::int64_t t = 0; t < 2; ++t) {
+      const auto begin = static_cast<std::size_t>(t * width);
+      const auto end = begin + static_cast<std::size_t>(want_counts[static_cast<std::size_t>(t)]);
+      EXPECT_TRUE(std::equal(got.begin() + begin, got.begin() + end, want.begin() + begin))
+          << "row " << t;
+    }
+  }
+}
+
+TEST_F(QsaIndexerGpu, AttentionOverASelectionMatchesTheHost) {
+  const std::int64_t capacity = 3000, heads = 16, kv_heads = 2, dim = 256;
+  const Dims shape({1, capacity, kv_heads, dim});
+  std::vector<std::uint16_t> k_cache(static_cast<std::size_t>(shape.product()));
+  std::vector<std::uint16_t> v_cache(k_cache.size());
+  const std::vector<float> k = random_values(k_cache.size(), 60);
+  const std::vector<float> v = random_values(v_cache.size(), 61);
+  for (std::size_t i = 0; i < k.size(); ++i) {
+    k_cache[i] = float_to_f16_bits(k[i] * 2.0f);
+    v_cache[i] = float_to_f16_bits(v[i]);
+  }
+  std::vector<float> q = random_values(heads * dim, 62);
+  std::vector<std::int32_t> slot = {0};
+  std::vector<std::int32_t> pos = {2999};
+  std::vector<std::int32_t> picks;
+  for (std::int32_t p = 0; p < 3000 && picks.size() < 2051; p += 1 + p % 3) {
+    picks.push_back(p);
+  }
+  std::vector<std::int32_t> count = {static_cast<std::int32_t>(picks.size())};
+  const auto width = static_cast<std::int64_t>(picks.size());
+  std::vector<std::uint8_t> workspace(
+      static_cast<std::size_t>(attention_decode_workspace_bytes(1, heads, dim)));
+  std::vector<float> want(static_cast<std::size_t>(heads * dim));
+  ASSERT_TRUE(
+      attention_decode_f16kv(
+          cpu_, host_view(want, DType::kF32, Dims({1, heads, dim})),
+          host_view(q, DType::kF32, Dims({1, heads, dim})), host_view(k_cache, DType::kF16, shape),
+          host_view(v_cache, DType::kF16, shape), host_view(slot, DType::kI32, Dims({1})),
+          host_view(pos, DType::kI32, Dims({1})), 1.0f / 16.0f,
+          host_view(workspace, DType::kU8, Dims({static_cast<std::int64_t>(workspace.size())})),
+          host_view(picks, DType::kI32, Dims({1, width})), host_view(count, DType::kI32, Dims({1})))
+          .is_ok());
+  const TensorView out =
+      device_copy(std::vector<float>(want.size()), DType::kF32, Dims({1, heads, dim}));
+  ASSERT_TRUE(
+      attention_decode_f16kv(
+          gpu_, out, device_copy(q, DType::kF32, Dims({1, heads, dim})),
+          device_copy(k_cache, DType::kF16, shape), device_copy(v_cache, DType::kF16, shape),
+          device_copy(slot, DType::kI32, Dims({1})), device_copy(pos, DType::kI32, Dims({1})),
+          1.0f / 16.0f,
+          device_copy(workspace, DType::kU8, Dims({static_cast<std::int64_t>(workspace.size())})),
+          device_copy(picks, DType::kI32, Dims({1, width})),
+          device_copy(count, DType::kI32, Dims({1})))
+          .is_ok());
+  const std::vector<float> got = host_copy<float>(out);
+  float scale = 0.0f;
+  for (const float w : want) {
+    scale = std::max(scale, std::abs(w));
+  }
+  for (std::size_t i = 0; i < want.size(); ++i) {
+    ASSERT_NEAR(got[i], want[i], 64.0f * 1.2e-7f * scale) << "at " << i;
+  }
+}
+
+} // namespace
+} // namespace cookillm

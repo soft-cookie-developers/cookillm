@@ -71,6 +71,7 @@ add_executable(cookillm_kernel_tests
   kernels/attention_test.cpp
   kernels/gated_delta_test.cpp
   kernels/int8_linear_test.cpp
+  kernels/qsa_indexer_test.cpp
   kernels/qwen4_kernels_test.cpp
   model/weights_test.cpp
   io/safetensors_writer.cpp)
@@ -123,6 +124,7 @@ if(COOKILLM_GPU_TESTS)
     gpu/full_attention_gpu_test.cpp
     gpu/gated_deltanet_gpu_test.cpp
     gpu/model_gpu_test.cpp
+    gpu/qsa_indexer_gpu_test.cpp
     gpu/qwen4_kernels_gpu_test.cpp)
   target_link_libraries(cookillm_gpu_tests
     PRIVATE cookillm_kernels cookillm_model cookillm_test_support GTest::gtest_main

@@ -1,5 +1,6 @@
 #include "core/cuda_check.hpp"
 #include "kernels/cuda/f32_rope.hpp"
+#include "kernels/cuda/rope_neox.cuh"
 
 #include <cstdint>
 
@@ -16,13 +17,11 @@ __global__ void rope_neox_f32_kernel(float* x, const std::int32_t* positions, st
     const std::int64_t row = p / half;
     const std::int64_t t = row / heads;
     float* head = x + row * dim;
-    const float theta = static_cast<float>(positions[t]) * powf(theta_scale, static_cast<float>(i));
-    const float c = cosf(theta);
-    const float s = sinf(theta);
-    const float x0 = head[i];
-    const float x1 = head[i + half];
-    head[i] = x0 * c - x1 * s;
-    head[i + half] = x0 * s + x1 * c;
+    float x0 = head[i];
+    float x1 = head[i + half];
+    rope_neox_pair(x0, x1, static_cast<float>(positions[t]), static_cast<int>(i), theta_scale);
+    head[i] = x0;
+    head[i + half] = x1;
   }
 }
 

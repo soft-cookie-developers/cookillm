@@ -62,12 +62,11 @@ __device__ inline Partial partial_at(float* workspace, std::int64_t row, int spl
 // head, m < per_lane = head_dim / 32, in registers. The warps' results are merged into the block's
 // partial result.
 template <int per_lane>
-__global__ void attention_partial_f16kv_kernel(float* workspace, const float* q,
-                                               const __half* k_cache, const __half* v_cache,
-                                               const std::int32_t* slots,
-                                               const std::int32_t* positions,
-                                               std::int64_t slot_count, std::int64_t capacity,
-                                               int heads, int kv_heads, int dim, float scale) {
+__global__ void attention_partial_f16kv_kernel(
+    float* workspace, const float* q, const __half* k_cache, const __half* v_cache,
+    const std::int32_t* slots, const std::int32_t* positions, const std::int32_t* selected,
+    const std::int32_t* counts, int selected_width, std::int64_t slot_count, std::int64_t capacity,
+    int heads, int kv_heads, int dim, float scale) {
   __shared__ float warp_max[kWarps];
   __shared__ float warp_total[kWarps];
   __shared__ float warp_acc[kWarps][kMaxAttentionHeadDim];
@@ -83,7 +82,10 @@ __global__ void attention_partial_f16kv_kernel(float* workspace, const float* q,
   if (slot < 0 || slot >= slot_count || pos < 0 || pos >= capacity) {
     return; // the merge writes NaN for the row
   }
-  const int length = pos + 1;
+  // The positions read: 0 to pos, or the row's selected positions.
+  const std::int32_t* picks =
+      selected != nullptr ? selected + static_cast<std::int64_t>(t) * selected_width : nullptr;
+  const int length = picks != nullptr ? counts[t] : pos + 1;
   const int chunk = (length + kSplits - 1) / kSplits;
   const int begin = split * chunk;
   const int end = min(length, begin + chunk);
@@ -101,7 +103,8 @@ __global__ void attention_partial_f16kv_kernel(float* workspace, const float* q,
   float total = 0.0f;
   const std::int64_t row = static_cast<std::int64_t>(kv_heads) * dim;
   const std::int64_t base = static_cast<std::int64_t>(slot) * capacity * row + kvh * dim;
-  for (int p = begin + warp; p < end; p += kWarps) {
+  for (int k = begin + warp; k < end; k += kWarps) {
+    const std::int64_t p = picks != nullptr ? picks[k] : k;
     const __half* kp = k_cache + base + p * row;
     float dot = 0.0f;
 #pragma unroll
@@ -224,7 +227,8 @@ Status write_kv_f16(CudaBackend& backend, const TensorView& k_cache, const Tenso
 Status attention_decode_f16kv(CudaBackend& backend, const TensorView& out, const TensorView& q,
                               const TensorView& k_cache, const TensorView& v_cache,
                               const TensorView& slots, const TensorView& positions, float scale,
-                              const TensorView& workspace) {
+                              const TensorView& workspace, const TensorView& selected,
+                              const TensorView& counts) {
   const std::int64_t rows = q.shape()[0] * q.shape()[1];
   if (rows == 0) {
     return Status::ok();
@@ -238,10 +242,14 @@ Status attention_decode_f16kv(CudaBackend& backend, const TensorView& out, const
   const auto* slot_ids = static_cast<const std::int32_t*>(slots.data());
   const auto* pos = static_cast<const std::int32_t*>(positions.data());
   const dim3 grid(static_cast<unsigned>(rows), kSplits, 1);
+  const bool has_selection = selected.rank() != 0;
   const auto launch_partial = [&](auto kernel) {
     kernel<<<grid, kWarps * 32, 0, backend.stream()>>>(
         parts, static_cast<const float*>(q.data()), static_cast<const __half*>(k_cache.data()),
-        static_cast<const __half*>(v_cache.data()), slot_ids, pos, k_cache.shape()[0],
+        static_cast<const __half*>(v_cache.data()), slot_ids, pos,
+        has_selection ? static_cast<const std::int32_t*>(selected.data()) : nullptr,
+        has_selection ? static_cast<const std::int32_t*>(counts.data()) : nullptr,
+        has_selection ? static_cast<int>(selected.shape()[1]) : 0, k_cache.shape()[0],
         k_cache.shape()[1], heads, static_cast<int>(k_cache.shape()[2]), dim, scale);
   };
   switch (dim / 32) {

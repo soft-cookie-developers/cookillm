@@ -7,10 +7,9 @@
 //   q, k     = rms_norm per head, then rotary embedding of the first rotary_dim values
 //   out      = attn_output(attention(q, cached k and v) * sigmoid(gate))
 //
-// The checkpoint's indexer picks, past indexer_top_k cached tokens, which compressed blocks of
-// the cache each query attends to. Below that budget every cached token is picked, so attending
-// to the whole cache is the same computation; this block attends to the whole cache and refuses
-// longer sequences until the indexer selection is in place.
+// Attention reads the cached positions the block's indexer selects (kernels/qsa_indexer.hpp):
+// every position while the sequence holds at most indexer_top_k / compress_ratio complete blocks of
+// compress_ratio positions, and past that the best-scoring blocks plus the newest positions.
 
 #include "core/backend.hpp"
 #include "core/device_arena.hpp"
@@ -25,6 +24,14 @@
 
 namespace cookillm::qwen4 {
 
+// The indexer that picks the positions a query reads.
+struct Indexer {
+  Matrix q;          // hidden to indexer_heads * indexer_dim
+  Matrix k;          // hidden to indexer_dim
+  TensorView q_norm; // F32 [1, indexer_dim]
+  TensorView k_norm; // F32 [1, indexer_dim]
+};
+
 struct Attention {
   Matrix q;          // hidden to heads * 2 * head_dim
   Matrix k;          // hidden to kv_heads * head_dim
@@ -32,18 +39,19 @@ struct Attention {
   Matrix o;          // heads * head_dim to hidden
   TensorView q_norm; // F32 [1, head_dim]
   TensorView k_norm; // F32 [1, head_dim]
+  Indexer indexer;
 };
 
-// The f16 key and value cache, per sequence slot.
+// The f16 key and value cache, and the indexer's raw and pooled keys, per sequence slot.
 struct AttentionCache {
-  TensorView k; // F16 [slots, capacity, kv_heads, head_dim]
-  TensorView v; // F16 [slots, capacity, kv_heads, head_dim]
+  TensorView k;     // F16 [slots, capacity, kv_heads, head_dim]
+  TensorView v;     // F16 [slots, capacity, kv_heads, head_dim]
+  TensorView index; // F16 [slots, capacity, 2, indexer_dim]
 };
 
-// The longest sequence the whole-cache attention computes as the checkpoint does: the indexer
-// keeps every cached token up to its budget, plus the tokens of the incomplete block it always
-// keeps.
-std::int64_t max_dense_tokens(const Config& config);
+// Scratch bytes attention_decode() takes per row beyond the main attention's, for a cache of
+// `capacity` positions: the indexer's keys, query, scores and selection.
+std::size_t indexer_scratch_bytes(const Config& config, std::int64_t capacity);
 
 Result<Attention> load_attention(Backend& backend, DeviceArena& arena,
                                  const GgufCheckpoint& checkpoint, int layer, const Config& config);
