@@ -4,8 +4,10 @@
 #include "kernels/cuda/rms_norm_row.cuh"
 #include "kernels/cuda/rope_neox.cuh"
 
+#include <algorithm>
 #include <cstdint>
 #include <cub/block/block_scan.cuh>
+#include <string>
 
 #include <cuda_fp16.h>
 
@@ -81,6 +83,10 @@ __global__ void qsa_write_keys_kernel(__half* cache, const float* keys, std::int
 }
 
 constexpr int kSelectThreads = 256;
+// Score warps per CUDA block, and the most CUDA blocks per token: about three per SM of an RTX
+// 3090.
+constexpr int kScoreWarps = 8;
+constexpr std::int64_t kScoreGrid = 256;
 using BlockScan = cub::BlockScan<int, kSelectThreads>;
 
 // The score of block b of the row, by warp: as lightning_indexer_kernel_vec computes it, lane l
@@ -110,15 +116,45 @@ __device__ inline float block_score(const float* q, int heads, const __half* poo
   return score;
 }
 
+// The scores of the complete blocks of each row that has more than `budget` of them, one warp per
+// block, into the row's part of the workspace. The grid's y is the token; its x strides over the
+// blocks, so a decode step's one token still spreads over the whole device.
+__global__ void qsa_score_kernel(const float* q, const __half* cache, const std::int32_t* slots,
+                                 const std::int32_t* positions, std::int64_t slot_count,
+                                 std::int64_t capacity, int heads, int ratio, int budget,
+                                 float weight, float* workspace) {
+  const std::int64_t t = blockIdx.y;
+  const std::int32_t slot = slots[t];
+  const std::int32_t pos = positions[t];
+  if (!valid_row(slot, pos, slot_count, capacity)) {
+    return;
+  }
+  const int blocks = (pos + 1) / ratio;
+  if (blocks <= budget) {
+    return;
+  }
+  float* scores = workspace + t * (capacity / ratio);
+  const int lane = threadIdx.x % kLanes;
+  const int warps = blockDim.x / kLanes;
+  const float* qt = q + t * heads * kLanes * 4;
+  const int dim = kLanes * 4;
+  for (int b = blockIdx.x * warps + threadIdx.x / kLanes; b < blocks; b += gridDim.x * warps) {
+    const float score = block_score(
+        qt, heads, cache + ((slot * capacity + b * ratio + ratio - 1) * 2 + 1) * dim, weight, lane);
+    if (lane == 0) {
+      scores[b] = score;
+    }
+  }
+}
+
 // One block per token. With at most `budget` complete blocks the row reads every position;
-// otherwise the blocks are scored into the workspace, a radix select over the scores' bits
-// (non-negative floats order as their bits do) finds the budget-th largest score, and the blocks
-// above it, then the lowest-numbered blocks at it, are written in block order, then the tail.
-__global__ void qsa_select_kernel(std::int32_t* selected, std::int32_t* counts, const float* q,
-                                  const __half* cache, const std::int32_t* slots,
-                                  const std::int32_t* positions, std::int64_t slot_count,
-                                  std::int64_t capacity, int heads, int ratio, int budget,
-                                  int width, float weight, float* workspace) {
+// otherwise a radix select over the scores qsa_score_kernel left (non-negative floats order as
+// their bits do) finds the budget-th largest score, and the blocks above it, then the
+// lowest-numbered blocks at it, are written in block order, then the tail.
+__global__ void qsa_select_kernel(std::int32_t* selected, std::int32_t* counts,
+                                  const std::int32_t* slots, const std::int32_t* positions,
+                                  std::int64_t slot_count, std::int64_t capacity, int ratio,
+                                  int budget, int width, const float* workspace) {
   __shared__ int histogram[256];
   __shared__ unsigned cut_bits;
   __shared__ int cut_needed;
@@ -144,20 +180,7 @@ __global__ void qsa_select_kernel(std::int32_t* selected, std::int32_t* counts, 
     return;
   }
 
-  float* scores = workspace + t * (capacity / ratio);
-  const int warp = threadIdx.x / kLanes;
-  const int lane = threadIdx.x % kLanes;
-  const int warps = blockDim.x / kLanes;
-  const float* qt = q + t * heads * kLanes * 4;
-  const int dim = kLanes * 4;
-  for (int b = warp; b < blocks; b += warps) {
-    const float score = block_score(
-        qt, heads, cache + ((slot * capacity + b * ratio + ratio - 1) * 2 + 1) * dim, weight, lane);
-    if (lane == 0) {
-      scores[b] = score;
-    }
-  }
-  __syncthreads();
+  const float* scores = workspace + t * (capacity / ratio);
 
   // Radix select, eight bits at a time from the top: `needed` counts how many blocks at or below
   // the prefix found so far are still to be taken.
@@ -257,13 +280,30 @@ Status qsa_select(CudaBackend& backend, const TensorView& selected, const Tensor
     return Status::ok();
   }
   COOKILLM_RETURN_IF_ERROR(check_grid_x(n));
+  if (n > 65535) {
+    return Status(StatusCode::kInvalidArgument,
+                  "qsa_select: " + std::to_string(n) + " rows, more than a grid's 65535");
+  }
+  const std::int64_t capacity = cache.shape()[1];
+  const int budget = static_cast<int>(top_k / ratio);
+  // Enough CUDA blocks of score warps to cover the device; each strides over the row's blocks.
+  const std::int64_t score_blocks =
+      std::min<std::int64_t>((capacity / ratio + kScoreWarps - 1) / kScoreWarps, kScoreGrid);
+  if (capacity / ratio > budget && score_blocks > 0) {
+    const dim3 grid(static_cast<unsigned>(score_blocks), static_cast<unsigned>(n));
+    qsa_score_kernel<<<grid, kScoreWarps * kLanes, 0, backend.stream()>>>(
+        static_cast<const float*>(q.data()), static_cast<const __half*>(cache.data()),
+        static_cast<const std::int32_t*>(slots.data()),
+        static_cast<const std::int32_t*>(positions.data()), cache.shape()[0], capacity,
+        static_cast<int>(q.shape()[1]), ratio, budget, weight,
+        static_cast<float*>(workspace.data()));
+    COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
+  }
   qsa_select_kernel<<<static_cast<unsigned>(n), kSelectThreads, 0, backend.stream()>>>(
       static_cast<std::int32_t*>(selected.data()), static_cast<std::int32_t*>(counts.data()),
-      static_cast<const float*>(q.data()), static_cast<const __half*>(cache.data()),
       static_cast<const std::int32_t*>(slots.data()),
-      static_cast<const std::int32_t*>(positions.data()), cache.shape()[0], cache.shape()[1],
-      static_cast<int>(q.shape()[1]), ratio, static_cast<int>(top_k / ratio),
-      static_cast<int>(selected.shape()[1]), weight, static_cast<float*>(workspace.data()));
+      static_cast<const std::int32_t*>(positions.data()), cache.shape()[0], capacity, ratio, budget,
+      static_cast<int>(selected.shape()[1]), static_cast<const float*>(workspace.data()));
   COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
   return Status::ok();
 }

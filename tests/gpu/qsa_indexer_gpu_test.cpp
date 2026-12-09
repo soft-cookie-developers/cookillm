@@ -163,6 +163,55 @@ TEST_F(QsaIndexerGpu, RunsPoolAsTheirTokensOneByOne) {
   EXPECT_EQ(host_copy<std::uint16_t>(run_cache), host_copy<std::uint16_t>(step_cache));
 }
 
+// A decode step's one row over more blocks than the score grid's warps cover in one pass.
+TEST_F(QsaIndexerGpu, SelectsForOneRowOverALongContext) {
+  const std::int64_t capacity = 40000, heads = 16, top_k = 2048;
+  const Dims shape({1, capacity, 2, kDim});
+  std::vector<std::uint16_t> cache(static_cast<std::size_t>(shape.product()));
+  const std::vector<float> keys = random_values(cache.size(), 8);
+  for (std::size_t i = 0; i < cache.size(); ++i) {
+    cache[i] = float_to_f16_bits(keys[i]);
+  }
+  const std::int64_t width = qsa_selection_width(top_k, kRatio);
+  std::vector<std::int32_t> slot_ids = {0};
+  for (const std::int32_t position : {2051, 21000, 39998}) {
+    SCOPED_TRACE("position " + std::to_string(position));
+    std::vector<std::int32_t> positions = {position};
+    std::vector<float> q = random_values(heads * kDim, 60 + position);
+    std::vector<std::int32_t> want(static_cast<std::size_t>(width), -1);
+    std::vector<std::int32_t> want_counts(1);
+    std::vector<std::uint8_t> host_workspace(
+        static_cast<std::size_t>(qsa_select_workspace_bytes(1, capacity, kRatio)));
+    ASSERT_TRUE(qsa_select(cpu_, host_view(want, DType::kI32, Dims({1, width})),
+                           host_view(want_counts, DType::kI32, Dims({1})),
+                           host_view(q, DType::kF32, Dims({1, heads, kDim})),
+                           host_view(cache, DType::kF16, shape),
+                           host_view(slot_ids, DType::kI32, Dims({1})),
+                           host_view(positions, DType::kI32, Dims({1})), kRatio, top_k,
+                           1.0f / std::sqrt(128.0f),
+                           host_view(host_workspace, DType::kU8,
+                                     Dims({static_cast<std::int64_t>(host_workspace.size())})))
+                    .is_ok());
+    const TensorView selected =
+        device_copy(std::vector<std::int32_t>(static_cast<std::size_t>(width), -1), DType::kI32,
+                    Dims({1, width}));
+    const TensorView counts = device_copy(std::vector<std::int32_t>(1), DType::kI32, Dims({1}));
+    const TensorView workspace =
+        device_copy(std::vector<std::uint8_t>(host_workspace.size(), 0xff), DType::kU8,
+                    Dims({static_cast<std::int64_t>(host_workspace.size())}));
+    ASSERT_TRUE(qsa_select(gpu_, selected, counts,
+                           device_copy(q, DType::kF32, Dims({1, heads, kDim})),
+                           device_copy(cache, DType::kF16, shape),
+                           device_copy(slot_ids, DType::kI32, Dims({1})),
+                           device_copy(positions, DType::kI32, Dims({1})), kRatio, top_k,
+                           1.0f / std::sqrt(128.0f), workspace)
+                    .is_ok());
+    ASSERT_EQ(host_copy<std::int32_t>(counts), want_counts);
+    const std::vector<std::int32_t> got = host_copy<std::int32_t>(selected);
+    EXPECT_TRUE(std::equal(got.begin(), got.begin() + want_counts[0], want.begin()));
+  }
+}
+
 // Random pooled keys with groups of equal keys, so the cut falls among equal scores, at positions
 // that read every position, just past the budget, and far past it.
 TEST_F(QsaIndexerGpu, SelectsTheSameBlocksAsTheHost) {
@@ -204,8 +253,10 @@ TEST_F(QsaIndexerGpu, SelectsTheSameBlocksAsTheHost) {
     std::vector<std::int32_t> none(static_cast<std::size_t>(2 * width), -1);
     const TensorView selected = device_copy(none, DType::kI32, Dims({2, width}));
     const TensorView counts = device_copy(std::vector<std::int32_t>(2), DType::kI32, Dims({2}));
-    const TensorView workspace = device_copy(
-        host_workspace, DType::kU8, Dims({static_cast<std::int64_t>(host_workspace.size())}));
+    // All bits set: a score the device does not write reads as NaN.
+    const TensorView workspace =
+        device_copy(std::vector<std::uint8_t>(host_workspace.size(), 0xff), DType::kU8,
+                    Dims({static_cast<std::int64_t>(host_workspace.size())}));
     ASSERT_TRUE(qsa_select(gpu_, selected, counts,
                            device_copy(q, DType::kF32, Dims({2, heads, kDim})), device_cache,
                            device_copy(slot_ids, DType::kI32, Dims({2})),
