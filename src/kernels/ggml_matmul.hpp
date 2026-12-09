@@ -54,7 +54,7 @@ std::int64_t ggml_matmul_glu_workspace_bytes(const Backend& backend, GgmlType ty
 // out = up * silu(gate), where gate and up are ggml_matmul's products of `in` with two matrices of
 // the same shape, the first half of a SwiGLU feed-forward, run as llama.cpp runs it: one fused MMQ
 // where it fuses them (whole tiles of rows, a type with a fused loader, enough tiles to fill the
-// device), otherwise the two products and swiglu_f32.
+// device), otherwise the two products and llama.cpp's SwiGLU kernel.
 //
 //   gate, up   U8  [rows, row_bytes]
 //   in, out    as for ggml_matmul

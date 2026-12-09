@@ -29,6 +29,9 @@ std::int64_t f32_matmul_workspace_bytes(const Backend& backend, DType dtype, std
 #if COOKILLM_WITH_CUDA
     return cuda::f32_matmul_workspace_bytes(dtype, n, cols);
 #else
+    (void)dtype;
+    (void)n;
+    (void)cols;
     break;
 #endif
   case Device::kHost:

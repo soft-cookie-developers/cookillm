@@ -1,8 +1,9 @@
 #pragma once
 
 // The weight matrices of a GGUF checkpoint on the device, and their products with float32
-// activations: block-quantized matrices through quantize_q8_1 and ggml_matvec, BF16 and F32
-// matrices through f32_linear, which is how llama.cpp's CUDA backend runs each kind in decode.
+// activations, run as llama.cpp's CUDA backend runs each kind: block-quantized matrices through
+// quantize_q8_1 and ggml_matvec for the few rows of a decode step and through ggml_matmul (MMQ)
+// for more, BF16 and F32 matrices through f32_linear and f32_matmul (cuBLAS).
 
 #include "core/backend.hpp"
 #include "core/device_arena.hpp"
@@ -14,21 +15,27 @@
 #include <cstdint>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace cookillm::qwen4 {
 
 // A [rows, cols] matrix: U8 [rows, row_bytes] for a block-quantized type, BF16 or F32 [rows,
-// cols] otherwise.
+// cols] otherwise. A quantized matrix is followed by the zeros ggml_matmul reads past it.
 struct Matrix {
   TensorView data;
   GgmlType type = GgmlType::kF32;
   std::int64_t rows = 0;
   std::int64_t cols = 0;
+  // The rows of each checkpoint tensor of a stack (load_stacked), in order; empty for one tensor.
+  // The matrix kernels' results depend on the shape they are given, so a product of many
+  // activation rows runs part by part, each as llama.cpp multiplies that tensor.
+  std::vector<std::int64_t> part_rows;
 
   bool quantized() const { return type != GgmlType::kBF16 && type != GgmlType::kF32; }
 };
 
-// One [rows, cols] matrix per expert, block-quantized: U8 [experts, rows, row_bytes].
+// One [rows, cols] matrix per expert, block-quantized: U8 [experts, rows, row_bytes], followed by
+// the zeros ggml_matmul_experts reads past it.
 struct ExpertMatrices {
   TensorView data;
   GgmlType type = GgmlType::kF32;
@@ -36,6 +43,10 @@ struct ExpertMatrices {
   std::int64_t rows = 0;
   std::int64_t cols = 0;
 };
+
+// The zeros the loads below put after a matrix of `type` with rows of `cols` values, which the
+// matrix kernels read past its last row, as llama.cpp allocates them; none for BF16 and F32.
+std::int64_t padding_bytes(GgmlType type, std::int64_t cols);
 
 // Copies the checkpoint tensor `name` into `arena`. A tensor of ggml shape [cols, rows] is a
 // matrix; a vector of n values loads as [1, n]. Fails when it is absent, when its type is not one
@@ -77,16 +88,31 @@ Result<TensorView> allocate_q8(Backend& backend, DeviceArena& scratch, std::int6
 // The q8_1 form of activations F32 [n, cols] that quantized products read, from `scratch`.
 Result<TensorView> quantize(Backend& backend, DeviceArena& scratch, const TensorView& in);
 
+// The bytes of workspace the products below take from `scratch` for n activation rows (and
+// `slots` experts per token), at most one product's at a time. The scratch they share with the
+// rest of a step must hold the largest.
+std::int64_t linear_workspace_bytes(const Backend& backend, const Matrix& matrix, std::int64_t n);
+std::int64_t expert_linear_workspace_bytes(const Backend& backend, const ExpertMatrices& experts,
+                                           std::int64_t n, std::int64_t slots);
+std::int64_t swiglu_linear_workspace_bytes(const Backend& backend, const Matrix& gate,
+                                           const Matrix& up, std::int64_t n);
+std::int64_t expert_swiglu_linear_workspace_bytes(const Backend& backend,
+                                                  const ExpertMatrices& gate,
+                                                  const ExpertMatrices& up, std::int64_t n,
+                                                  std::int64_t slots);
+
 // out (F32 [n, rows]) = in (F32 [n, cols]) times the matrix transposed. `q8`, when not empty, is
 // quantize(in), made once and shared by the products that read the same activations; otherwise a
-// quantized matrix quantizes `in` into `scratch` itself.
+// quantized matrix quantizes `in` into `scratch` itself when it needs it. Products of more rows
+// than the matrix-vector kernels take read `in` alone, with workspace from `scratch`.
 Status linear(Backend& backend, DeviceArena& scratch, const TensorView& out, const TensorView& in,
               const Matrix& matrix, const TensorView& q8 = TensorView());
 
 // out (F32 [n, slots, rows]) = for each token t and slot s, expert ids[t][s] times the activations
-// `q8` (U8 [n, n_in, cols / 32 * 36]) row s % n_in.
-Status expert_linear(Backend& backend, const TensorView& out, const TensorView& q8,
-                     const TensorView& ids, const ExpertMatrices& experts);
+// `in` (F32 [n, n_in, cols]) row s % n_in. `q8` (U8 [n, n_in, cols / 32 * 36]) as for linear.
+Status expert_linear(Backend& backend, DeviceArena& scratch, const TensorView& out,
+                     const TensorView& in, const TensorView& ids, const ExpertMatrices& experts,
+                     const TensorView& q8 = TensorView());
 
 // out (F32 [n, rows]) = silu(in times gate transposed) * (in times up transposed), the first half
 // of a SwiGLU feed-forward. Two quantized matrices of one type run as one fused product, as
@@ -96,9 +122,10 @@ Status swiglu_linear(Backend& backend, DeviceArena& scratch, const TensorView& o
                      const TensorView& q8 = TensorView());
 
 // out (F32 [n, slots, rows]) = silu(gate) * up for the experts ids chooses, as expert_linear
-// chooses them; fused when gate and up share a type.
+// chooses them; fused when gate and up share a type and llama.cpp fuses them. `in` and `q8` as for
+// expert_linear.
 Status expert_swiglu_linear(Backend& backend, DeviceArena& scratch, const TensorView& out,
-                            const TensorView& q8, const TensorView& ids, const ExpertMatrices& gate,
-                            const ExpertMatrices& up);
+                            const TensorView& in, const TensorView& ids, const ExpertMatrices& gate,
+                            const ExpertMatrices& up, const TensorView& q8 = TensorView());
 
 } // namespace cookillm::qwen4

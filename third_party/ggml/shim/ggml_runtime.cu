@@ -132,6 +132,16 @@ static bool ggml_is_contiguous_m_n(const struct ggml_tensor* tensor, int m, int 
   return true;
 }
 
+bool ggml_is_empty(const struct ggml_tensor* tensor) {
+  for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+    if (tensor->ne[i] == 0) {
+      // empty if any dimension has no elements
+      return true;
+    }
+  }
+  return false;
+}
+
 bool ggml_is_contiguous(const struct ggml_tensor* tensor) {
   return ggml_is_contiguous_m_n(tensor, 0, GGML_MAX_DIMS);
 }

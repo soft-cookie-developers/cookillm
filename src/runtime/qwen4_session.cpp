@@ -32,9 +32,10 @@ Result<TensorView> first_rows(const TensorView& view, std::int64_t n) {
 
 } // namespace
 
-std::size_t Qwen4Session::memory_bytes(const qwen4::Model& model, const Qwen4Limits& limits) {
+std::size_t Qwen4Session::memory_bytes(const Backend& backend, const qwen4::Model& model,
+                                       const Qwen4Limits& limits) {
   return qwen4::cache_bytes(model.config, limits.max_seqs, limits.max_tokens) +
-         qwen4::scratch_bytes(model.config, limits.max_step_tokens, limits.max_tokens) +
+         qwen4::scratch_bytes(backend, model, limits.max_step_tokens, limits.max_tokens) +
          io_bytes(model, limits);
 }
 
@@ -69,7 +70,7 @@ Result<Qwen4Session> Qwen4Session::create(Backend& backend, const qwen4::Model& 
                                                    backend.device()));
   Result<DeviceArena> scratch = DeviceArena::create(
       backend.allocator(),
-      qwen4::scratch_bytes(model.config, limits.max_step_tokens, limits.max_tokens));
+      qwen4::scratch_bytes(backend, model, limits.max_step_tokens, limits.max_tokens));
   COOKILLM_RETURN_IF_ERROR(scratch.status());
   COOKILLM_RETURN_IF_ERROR(backend.synchronize());
   return Qwen4Session(backend, model, limits, std::move(cache_arena).value(),
