@@ -52,6 +52,7 @@ Result<Ngram> load_ngram(Backend& backend, DeviceArena& arena, const GgufCheckpo
                                                     std::to_string(nc.head_dim));
   }
   g.table = table.shard->data(*table.info);
+  g.table_file = &table.shard->mapping();
   g.table_rows = static_cast<std::int64_t>(table.info->dims[1]);
   for (int h = 0; h < nc.heads(); ++h) {
     const auto end = static_cast<std::int64_t>(nc.head_offsets[static_cast<std::size_t>(h)]) +
@@ -103,6 +104,17 @@ std::vector<std::int32_t> ngram_rows(std::int32_t token, std::span<const std::in
     }
   }
   return rows;
+}
+
+Status prefetch_ngram_rows(std::span<const std::int32_t> rows, const Ngram& layer,
+                           const NgramConfig& config) {
+  const auto row_bytes = static_cast<std::size_t>(config.head_dim) * 2;
+  std::vector<std::span<const std::byte>> ranges;
+  ranges.reserve(rows.size());
+  for (const std::int32_t row : rows) {
+    ranges.push_back(layer.table.subspan(static_cast<std::size_t>(row) * row_bytes, row_bytes));
+  }
+  return layer.table_file->will_need(ranges);
 }
 
 std::vector<float> ngram_embedding(std::span<const std::int32_t> rows, const Ngram& layer,

@@ -247,6 +247,8 @@ Result<HostStep> prepare_step(std::span<const StepRow> rows, const Model& model,
                               const Cache& cache) {
   const Config& config = model.config;
   HostStep host;
+  // Each row's n-gram table rows, all asked for before any is read (prefetch_ngram_rows).
+  std::vector<std::int32_t> table_rows;
   for (std::size_t i = 0; i < rows.size(); ++i) {
     const StepRow& row = rows[i];
     // A slot's rows form one run: adjacent, at consecutive positions. The stateful kernels take
@@ -278,10 +280,14 @@ Result<HostStep> prepare_step(std::span<const StepRow> rows, const Model& model,
       host.outputs.push_back(static_cast<std::int32_t>(i));
     }
     if (model.ngram) {
-      const std::vector<std::int32_t> table_rows = ngram_rows(row.token, row.history, config.ngram);
-      const std::vector<float> e = ngram_embedding(table_rows, *model.ngram, config.ngram);
-      host.ngram.insert(host.ngram.end(), e.begin(), e.end());
+      const std::vector<std::int32_t> own = ngram_rows(row.token, row.history, config.ngram);
+      table_rows.insert(table_rows.end(), own.begin(), own.end());
     }
+  }
+  if (model.ngram && !rows.empty()) {
+    COOKILLM_RETURN_IF_ERROR(prefetch_ngram_rows(table_rows, *model.ngram, config.ngram));
+    const std::vector<float> e = ngram_embedding(table_rows, *model.ngram, config.ngram);
+    host.ngram.insert(host.ngram.end(), e.begin(), e.end());
   }
   host.long_runs = find_long_runs(host.slots);
   return host;

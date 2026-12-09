@@ -37,9 +37,10 @@ struct Ngram {
   TensorView norm_query; // F32 [hc, hidden]
   TensorView norm_conv;  // F32 [hc, hidden]
   TensorView conv;       // F32 [hc * hidden, conv kernel]
-  // The table, BF16 [rows, head_dim], in the mapped file.
+  // The table, BF16 [rows, head_dim], in the mapped file `table_file`.
   std::span<const std::byte> table;
   std::int64_t table_rows = 0;
+  const MappedFile* table_file = nullptr;
 };
 
 // The convolution history per sequence slot.
@@ -59,6 +60,12 @@ std::size_t ngram_state_bytes(const Config& config, std::int64_t slots);
 // first (only the last ngram_size - 1 are read; fewer means the sequence starts there).
 std::vector<std::int32_t> ngram_rows(std::int32_t token, std::span<const std::int32_t> history,
                                      const NgramConfig& config);
+
+// Starts reading the table pages that hold `rows` (ngram_rows of a step's tokens, together), so
+// that ngram_embedding on them finds them in memory: the reads of pages not yet there overlap,
+// instead of each gather waiting on its own.
+Status prefetch_ngram_rows(std::span<const std::int32_t> rows, const Ngram& layer,
+                           const NgramConfig& config);
 
 // The gathered embedding of one token, F32 [heads * head_dim], head by head.
 std::vector<float> ngram_embedding(std::span<const std::int32_t> rows, const Ngram& layer,

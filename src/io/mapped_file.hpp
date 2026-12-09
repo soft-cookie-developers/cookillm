@@ -34,6 +34,12 @@ public:
   // MADV_WILLNEED), for bulk uploads.
   Status advise_sequential(std::size_t offset, std::size_t length) const;
 
+  // Starts reading the pages that hold `ranges` (each inside this mapping) without waiting for
+  // them (MADV_WILLNEED), so that the reads that follow find them in memory, and reads of pages
+  // not yet in memory overlap rather than wait one after another. Pages already in memory cost a
+  // call each; a page shared by several ranges is asked for once.
+  Status will_need(std::span<const std::span<const std::byte>> ranges) const;
+
 private:
   void unmap();
 
