@@ -48,7 +48,7 @@ const char* usage() {
          "  --top-p <p>          in (0, 1] (default 1)\n"
          "  --seed <s>           for sampling (default 0)\n"
          "  --device cuda|host   where to run (default cuda)\n"
-         "  --step-tokens <n>    Qwen4: prompt tokens per step (default 8)\n"
+         "  --step-tokens <n>    Qwen4: prompt tokens per step (default the largest that fits)\n"
          "  --kv f16|q4_0        Qwen4: the attention cache format (default f16)\n"
          "  --context <n>        Qwen4: tokens the cache holds (default the prompt and --max-new)\n"
          "  --ignore-eos         keep going past the end-of-sequence tokens\n";

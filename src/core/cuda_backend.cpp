@@ -78,6 +78,13 @@ Status CudaBackend::fill_zero(void* dst, std::size_t bytes) {
   return Status::ok();
 }
 
+Result<std::optional<std::size_t>> CudaBackend::free_memory() {
+  std::size_t free = 0;
+  std::size_t total = 0;
+  COOKILLM_CUDA_RETURN_IF_ERROR(cudaMemGetInfo(&free, &total));
+  return std::optional<std::size_t>(free);
+}
+
 Result<std::unique_ptr<Recording>> CudaBackend::record(const std::function<Status()>& enqueue) {
   COOKILLM_CUDA_RETURN_IF_ERROR(
       cudaStreamBeginCapture(stream_.get(), cudaStreamCaptureModeThreadLocal));

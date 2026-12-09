@@ -33,7 +33,7 @@ const char* usage() {
          "scored, every position predicting the token after it. Prints the perplexity.\n"
          "\n"
          "  --chunks <n>         chunks scored (default all the ids hold)\n"
-         "  --step-tokens <n>    tokens per step (default 512)\n"
+         "  --step-tokens <n>    tokens per step (default the largest that fits)\n"
          "  --kv f16|q4_0        the attention cache format (default f16)\n"
          "  --out <path>         per scored position, in order: float32 log probability of\n"
          "                       the next token, int32 most probable token\n"

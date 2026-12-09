@@ -48,6 +48,11 @@ public:
   static std::size_t memory_bytes(const Backend& backend, const qwen4::Model& model,
                                   const Qwen4Limits& limits);
 
+  // The largest step (runtime/step_tokens.hpp) for `limits`, whose max_step_tokens is ignored,
+  // that keeps memory_bytes within `budget`. At most the window, at least max_seqs.
+  static Result<int> fitting_step_tokens(const Backend& backend, const qwen4::Model& model,
+                                         Qwen4Limits limits, std::size_t budget);
+
   // Starts an empty sequence in a cleared slot and returns its id.
   Result<int> add_sequence();
   Status remove_sequence(int seq);

@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 namespace cookillm {
@@ -61,6 +62,10 @@ public:
 
   // Queues setting `bytes` of this backend's memory at `dst` to zero.
   virtual Status fill_zero(void* dst, std::size_t bytes) = 0;
+
+  // Bytes of this backend's memory still free, as the device reports them, or nullopt where the
+  // backend has no such bound of its own (host memory).
+  virtual Result<std::optional<std::size_t>> free_memory() { return std::optional<std::size_t>(); }
 
   // Whether record() is supported. Where it is not, queue the work directly instead.
   virtual bool can_record() const { return false; }

@@ -1,7 +1,9 @@
 #include "runtime/qwen4_session.hpp"
 
 #include "core/allocator.hpp"
+#include "runtime/step_tokens.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <string>
 #include <utility>
@@ -39,6 +41,16 @@ std::size_t Qwen4Session::memory_bytes(const Backend& backend, const qwen4::Mode
   return qwen4::cache_bytes(model.config, limits.max_seqs, limits.max_tokens, limits.kv) +
          qwen4::scratch_bytes(backend, model, limits.max_step_tokens, limits.max_tokens) +
          io_bytes(model, limits);
+}
+
+Result<int> Qwen4Session::fitting_step_tokens(const Backend& backend, const qwen4::Model& model,
+                                              Qwen4Limits limits, std::size_t budget) {
+  return largest_fitting_step(
+      [&](int step) {
+        limits.max_step_tokens = step;
+        return memory_bytes(backend, model, limits);
+      },
+      budget, limits.max_seqs, std::max(limits.max_seqs, limits.max_tokens));
 }
 
 Result<Qwen4Session> Qwen4Session::create(Backend& backend, const qwen4::Model& model,

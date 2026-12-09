@@ -9,6 +9,7 @@
 #include "device.hpp"
 #include "io/gguf_checkpoint.hpp"
 #include "model/qwen4/model.hpp"
+#include "runtime/qwen4_session.hpp"
 
 #include <memory>
 #include <optional>
@@ -31,6 +32,13 @@ struct LoadedQwen4 {
 // model points into the weights arena and the checkpoint's mapping.
 Result<std::unique_ptr<LoadedQwen4>> load_qwen4(const std::string& first_shard,
                                                 DeviceChoice device);
+
+// The prompt tokens per step for `limits` when the command line names none: the largest step
+// whose session fits in the device's free memory, less kRecordingReserveBytes. On a backend with no
+// bound of its own, kHostStepTokens.
+inline constexpr std::size_t kRecordingReserveBytes = std::size_t{384} << 20;
+inline constexpr int kHostStepTokens = 512;
+Result<int> default_step_tokens(LoadedQwen4& loaded, const Qwen4Limits& limits);
 
 // The attention cache format a --kv flag names: f16 or q4_0.
 Result<qwen4::KvFormat> parse_kv_format(std::string_view text);

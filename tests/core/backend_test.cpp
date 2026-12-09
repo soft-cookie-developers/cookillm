@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include <gtest/gtest.h>
@@ -25,6 +26,13 @@ TEST(HostBackend, RunsOnTheHostWithHostMemory) {
   std::array<std::uint8_t, 8> bytes = {1, 2, 3, 4, 5, 6, 7, 8};
   ASSERT_TRUE(backend.fill_zero(bytes.data() + 2, 4).is_ok());
   EXPECT_EQ(bytes, (std::array<std::uint8_t, 8>{1, 2, 0, 0, 0, 0, 7, 8}));
+}
+
+TEST(HostBackend, HasNoFreeMemoryBoundOfItsOwn) {
+  HostBackend backend;
+  const Result<std::optional<std::size_t>> free = backend.free_memory();
+  ASSERT_TRUE(free.is_ok());
+  EXPECT_FALSE(free.value().has_value());
 }
 
 TEST(HostBackend, CannotRecordWork) {

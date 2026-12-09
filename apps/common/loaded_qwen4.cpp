@@ -1,6 +1,7 @@
 #include "loaded_qwen4.hpp"
 
 #include <chrono>
+#include <string>
 
 namespace cookillm::apps {
 
@@ -23,6 +24,23 @@ Result<std::unique_ptr<LoadedQwen4>> load_qwen4(const std::string& first_shard,
   loaded->load_seconds =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
   return loaded;
+}
+
+Result<int> default_step_tokens(LoadedQwen4& loaded, const Qwen4Limits& limits) {
+  std::optional<std::size_t> free;
+  COOKILLM_ASSIGN_OR_RETURN(free, loaded.backend->free_memory());
+  if (!free) {
+    return kHostStepTokens;
+  }
+  // The reserve covers what the session's own byte count leaves out: the recorded CUDA graphs of
+  // the step shapes and the libraries' workspaces. At 262K in steps of 2048 those took about
+  // 120 MiB above memory_bytes, the run's peak leaving about 380 MiB free.
+  if (*free <= kRecordingReserveBytes) {
+    return Status(StatusCode::kOutOfMemory,
+                  std::to_string(*free >> 20) + " MiB free leaves no room for a session");
+  }
+  return Qwen4Session::fitting_step_tokens(*loaded.backend, loaded.model, limits,
+                                           *free - kRecordingReserveBytes);
 }
 
 Result<qwen4::KvFormat> parse_kv_format(std::string_view text) {
