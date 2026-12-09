@@ -21,9 +21,19 @@
 #include "core/tensor_view.hpp"
 
 #include <cstddef>
+#include <functional>
+#include <memory>
 #include <string_view>
 
 namespace cookillm {
+
+// Work a backend recorded once, to queue again as a unit with Backend::replay(). It reads and
+// writes the same memory each time it runs: what changes between runs must be copied into that
+// memory first.
+class Recording {
+public:
+  virtual ~Recording() = default;
+};
 
 class Backend {
 public:
@@ -51,6 +61,18 @@ public:
 
   // Queues setting `bytes` of this backend's memory at `dst` to zero.
   virtual Status fill_zero(void* dst, std::size_t bytes) = 0;
+
+  // Whether record() is supported. Where it is not, queue the work directly instead.
+  virtual bool can_record() const { return false; }
+
+  // Records the kernels and copies `enqueue` queues, without running them. `enqueue` must queue
+  // only work on this backend: no synchronize(), and no copies from host memory, whose contents
+  // would be read when recorded rather than when replayed. kInvalidArgument when the backend
+  // cannot record.
+  virtual Result<std::unique_ptr<Recording>> record(const std::function<Status()>& enqueue);
+
+  // Queues the recorded work again. `recording` must come from this backend.
+  virtual Status replay(const Recording& recording);
 
 protected:
   Backend() = default;

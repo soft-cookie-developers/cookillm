@@ -88,11 +88,51 @@ struct StepRow {
   std::span<const std::int32_t> history;
 };
 
-// The bytes of scratch decode() needs for `n` rows.
+// A decode step in two parts. prepare_step() does the host's share: it checks the rows and
+// gathers their n-gram embeddings from the mapped table. enqueue_step() then queues the device
+// work, reading the step's inputs from device memory only, so the same call can be recorded once
+// and replayed with new inputs (see Backend::record).
+
+// The host values of a step's inputs, row by row.
+struct HostStep {
+  std::vector<std::int32_t> tokens;
+  std::vector<std::int32_t> slots;
+  std::vector<std::int32_t> positions;
+  std::vector<float> ngram; // F32 [n, ngram width]; empty without an n-gram block
+};
+
+// The device copies of a step's inputs: tokens, slots and positions I32 [n], and the n-gram
+// embedding F32 [n, ngram width] (an empty view without an n-gram block).
+struct StepInputs {
+  TensorView tokens;
+  TensorView slots;
+  TensorView positions;
+  TensorView ngram;
+};
+
+Result<HostStep> prepare_step(std::span<const StepRow> rows, const Model& model,
+                              const Cache& cache);
+
+// Device views of `n` rows of step inputs taken from `arena`, and the bytes they take.
+Result<StepInputs> allocate_step_inputs(Backend& backend, DeviceArena& arena, const Config& config,
+                                        std::int64_t n);
+std::size_t step_input_bytes(const Config& config, std::int64_t n);
+
+// Queues the copies of `host` into `inputs`, whose views must hold at least as many rows. `host`
+// must stay unchanged until the backend has synchronized.
+Status upload_step(Backend& backend, const HostStep& host, const StepInputs& inputs);
+
+// The bytes of scratch enqueue_step() needs for `n` rows.
 std::size_t scratch_bytes(const Config& config, std::int64_t n);
 
-// logits (F32 [n, vocab]) for the rows' tokens, after writing them to `cache`. Intermediate memory
-// comes from `scratch` and is given back.
+// Queues writing the step's tokens to `cache` and their logits (F32 [n, vocab]) to `logits`.
+// Intermediate memory comes from `scratch` and is given back before returning; at the same
+// starting mark it is the same memory every time.
+Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& logits,
+                    const StepInputs& inputs, const Model& model, const Cache& cache);
+
+// prepare_step, upload_step and enqueue_step with inputs from `scratch`, then waits for the
+// backend. `scratch` needs scratch_bytes plus step_input_bytes for the rows.
 Status decode(Backend& backend, DeviceArena& scratch, const TensorView& logits,
               std::span<const StepRow> rows, const Model& model, const Cache& cache);
 

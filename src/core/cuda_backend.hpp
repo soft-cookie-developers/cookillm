@@ -40,6 +40,11 @@ public:
   Status copy_to_host(void* dst, const void* src, std::size_t bytes) override;
   Status fill_zero(void* dst, std::size_t bytes) override;
 
+  // Records with CUDA stream capture into an instantiated graph, replayed with cudaGraphLaunch.
+  bool can_record() const override { return true; }
+  Result<std::unique_ptr<Recording>> record(const std::function<Status()>& enqueue) override;
+  Status replay(const Recording& recording) override;
+
   // The stream this backend's kernels are launched on.
   cudaStream_t stream() const { return stream_.get(); }
 

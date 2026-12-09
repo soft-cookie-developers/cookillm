@@ -2,6 +2,11 @@
 
 // Running a loaded Qwen4 model over sequences: each holds a cache slot, its position and the tokens
 // it has taken, which the n-gram block hashes. A prompt is fed as one decode step per token.
+//
+// The step's inputs and logits live in memory of their own, at the same addresses every step, and
+// the scratch starts empty, so the device work of a step with n sequences is the same work each
+// time. Where the backend can record, it is recorded on the first step of each n and replayed
+// after that.
 
 #include "core/backend.hpp"
 #include "core/device_arena.hpp"
@@ -11,6 +16,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -52,10 +59,15 @@ private:
   };
 
   Qwen4Session(Backend& backend, const qwen4::Model& model, const Qwen4Limits& limits,
-               DeviceArena cache_arena, DeviceArena scratch, qwen4::Cache cache)
+               DeviceArena cache_arena, DeviceArena io_arena, DeviceArena scratch,
+               qwen4::Cache cache, qwen4::StepInputs inputs, TensorView logits)
       : backend_(&backend), model_(&model), limits_(limits), cache_arena_(std::move(cache_arena)),
-        scratch_(std::move(scratch)), cache_(std::move(cache)),
-        sequences_(static_cast<std::size_t>(limits.max_seqs)) {}
+        io_arena_(std::move(io_arena)), scratch_(std::move(scratch)), cache_(std::move(cache)),
+        inputs_(inputs), logits_(logits), sequences_(static_cast<std::size_t>(limits.max_seqs)) {}
+
+  // The first n rows of the inputs and of the logits.
+  Result<qwen4::StepInputs> inputs_for(std::int64_t n) const;
+  Result<TensorView> logits_for(std::int64_t n) const;
 
   Status check(int seq) const;
 
@@ -63,8 +75,12 @@ private:
   const qwen4::Model* model_;
   Qwen4Limits limits_;
   DeviceArena cache_arena_;
+  DeviceArena io_arena_; // inputs_ and logits_
   DeviceArena scratch_;
   qwen4::Cache cache_;
+  qwen4::StepInputs inputs_;                                      // max_seqs rows
+  TensorView logits_;                                             // F32 [max_seqs, vocab]
+  std::map<std::int64_t, std::unique_ptr<Recording>> recordings_; // by rows in the step
   std::vector<Sequence> sequences_;
 };
 

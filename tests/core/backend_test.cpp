@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 #include <gtest/gtest.h>
@@ -24,6 +25,18 @@ TEST(HostBackend, RunsOnTheHostWithHostMemory) {
   std::array<std::uint8_t, 8> bytes = {1, 2, 3, 4, 5, 6, 7, 8};
   ASSERT_TRUE(backend.fill_zero(bytes.data() + 2, 4).is_ok());
   EXPECT_EQ(bytes, (std::array<std::uint8_t, 8>{1, 2, 0, 0, 0, 0, 7, 8}));
+}
+
+TEST(HostBackend, CannotRecordWork) {
+  HostBackend backend;
+  EXPECT_FALSE(backend.can_record());
+  bool queued = false;
+  const Result<std::unique_ptr<Recording>> recorded = backend.record([&]() -> Status {
+    queued = true;
+    return Status::ok();
+  });
+  EXPECT_FALSE(recorded.is_ok());
+  EXPECT_FALSE(queued);
 }
 
 TEST(RequireDevice, AcceptsViewsOnTheBackendDevice) {
