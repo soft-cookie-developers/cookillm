@@ -2,7 +2,9 @@
 
 #include "core/allocator.hpp"
 
+#include <cstddef>
 #include <string>
+#include <utility>
 
 namespace cookillm {
 namespace {
@@ -145,10 +147,13 @@ Result<std::vector<float>> Qwen4Session::step(std::span<const int> seqs,
       return invalid("the output rows must be rows of the step, in increasing order");
     }
   }
-  // Each run's history: the sequence's tokens, then the run's earlier tokens.
-  std::vector<std::vector<std::int32_t>> histories(seqs.size());
+  // Each run's tokens: the sequence's, then the run's. A row's history is the part of them before
+  // its own token, so the run's rows share one copy.
+  std::vector<std::vector<std::int32_t>> run_tokens;
+  run_tokens.reserve(seqs.size());
   std::vector<bool> seen(static_cast<std::size_t>(limits_.max_seqs), false);
   std::vector<qwen4::StepRow> rows;
+  std::size_t run_start = 0;
   for (std::size_t i = 0; i < seqs.size(); ++i) {
     COOKILLM_RETURN_IF_ERROR(check(seqs[i]));
     const auto seq = static_cast<std::size_t>(seqs[i]);
@@ -158,19 +163,27 @@ Result<std::vector<float>> Qwen4Session::step(std::span<const int> seqs,
                      " has entries apart from each other in one step");
     }
     seen[seq] = true;
-    histories[i] = continues ? histories[i - 1] : sequences_[seq].tokens;
-    if (continues) {
-      histories[i].push_back(ids[i - 1]);
+    if (!continues) {
+      run_start = i;
+      std::size_t end = i + 1;
+      while (end < seqs.size() && seqs[end] == seqs[i]) {
+        ++end;
+      }
+      std::vector<std::int32_t> tokens = sequences_[seq].tokens;
+      tokens.insert(tokens.end(), ids.begin() + static_cast<std::ptrdiff_t>(i),
+                    ids.begin() + static_cast<std::ptrdiff_t>(end));
+      run_tokens.push_back(std::move(tokens));
     }
-    if (static_cast<int>(histories[i].size()) >= limits_.max_tokens) {
+    const std::size_t position = sequences_[seq].tokens.size() + (i - run_start);
+    if (static_cast<int>(position) >= limits_.max_tokens) {
       return Status(StatusCode::kOutOfRange,
                     "qwen4 session: sequence " + std::to_string(seqs[i]) + " is full");
     }
     qwen4::StepRow row;
     row.token = ids[i];
     row.slot = seqs[i];
-    row.position = static_cast<std::int32_t>(histories[i].size());
-    row.history = histories[i];
+    row.position = static_cast<std::int32_t>(position);
+    row.history = std::span<const std::int32_t>(run_tokens.back()).first(position);
     row.logits = false;
     rows.push_back(row);
   }
