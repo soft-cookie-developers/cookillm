@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -33,6 +34,11 @@ struct Qwen4Limits {
 
 class Qwen4Session {
 public:
+  Qwen4Session(Qwen4Session&&) = default;
+  Qwen4Session& operator=(Qwen4Session&&) = delete;
+  // Waits for a step still running, whose inputs the session holds.
+  ~Qwen4Session();
+
   // The cache and working memory for `limits`, on `backend`. The model must outlive the session.
   static Result<Qwen4Session> create(Backend& backend, const qwen4::Model& model,
                                      const Qwen4Limits& limits);
@@ -49,6 +55,10 @@ public:
   // the float32 logits of the entries `outputs` names, in increasing order: [outputs.size(),
   // vocab], row i for entry outputs[i]. A sequence's entries are adjacent, so that several of them
   // form a run of its next tokens, in order.
+  //
+  // A step with no outputs returns once its work is queued, so that the host prepares the next
+  // step while the device runs this one. An error the device raises in it is reported by the next
+  // step, naming the step it came from. Steps count from 0 over the session's life.
   Result<std::vector<float>> step(std::span<const int> seqs, std::span<const std::int32_t> ids,
                                   std::span<const int> outputs);
 
@@ -72,6 +82,12 @@ private:
     std::vector<std::int32_t> tokens;
   };
 
+  // A step queued without waiting for it: its number, and the host inputs its uploads read.
+  struct Pending {
+    std::uint64_t index = 0;
+    qwen4::HostStep host;
+  };
+
   Qwen4Session(Backend& backend, const qwen4::Model& model, const Qwen4Limits& limits,
                DeviceArena cache_arena, DeviceArena io_arena, DeviceArena scratch,
                qwen4::Cache cache, qwen4::StepInputs inputs, TensorView logits)
@@ -84,6 +100,12 @@ private:
   Result<TensorView> logits_for(std::int64_t k) const;
 
   Status check(int seq) const;
+
+  // Waits for the pending step, if any, and reports its device error.
+  Status finish_pending();
+
+  // `synced`, the result of waiting for step `index`, with the step named if it failed.
+  static Status device_failure(std::uint64_t index, const Status& synced);
 
   Backend* backend_;
   const qwen4::Model* model_;
@@ -99,6 +121,8 @@ private:
            std::unique_ptr<Recording>>
       recordings_;
   std::vector<Sequence> sequences_;
+  std::optional<Pending> pending_;
+  std::uint64_t steps_ = 0; // steps taken so far
 };
 
 } // namespace cookillm

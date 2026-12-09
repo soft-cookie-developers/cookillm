@@ -96,6 +96,32 @@ Result<TensorView> Qwen4Session::logits_for(std::int64_t k) const {
   return first_rows(logits_, k);
 }
 
+Qwen4Session::~Qwen4Session() {
+  // The uploads of a step still running read its host inputs, which go with the session. Its error,
+  // if any, has no caller left to report to.
+  if (pending_.has_value()) {
+    static_cast<void>(backend_->synchronize());
+  }
+}
+
+Status Qwen4Session::finish_pending() {
+  if (!pending_.has_value()) {
+    return Status::ok();
+  }
+  const Status synced = backend_->synchronize();
+  const std::uint64_t index = pending_->index;
+  pending_.reset();
+  return device_failure(index, synced);
+}
+
+Status Qwen4Session::device_failure(std::uint64_t index, const Status& synced) {
+  if (synced.is_ok()) {
+    return synced;
+  }
+  return Status(synced.code(), "qwen4 session: step " + std::to_string(index) +
+                                   " failed on the device: " + synced.message());
+}
+
 Status Qwen4Session::check(int seq) const {
   if (seq < 0 || seq >= limits_.max_seqs || !sequences_[static_cast<std::size_t>(seq)].active) {
     return invalid("sequence " + std::to_string(seq) + " is not active");
@@ -196,6 +222,10 @@ Result<std::vector<float>> Qwen4Session::step(std::span<const int> seqs,
   const auto k = static_cast<std::int64_t>(outputs.size());
   qwen4::HostStep host;
   COOKILLM_ASSIGN_OR_RETURN(host, qwen4::prepare_step(rows, *model_, cache_));
+  // The host's share above ran while the device worked on the step before; it must be done before
+  // this step's inputs replace that one's.
+  COOKILLM_RETURN_IF_ERROR(finish_pending());
+  const std::uint64_t index = steps_++;
   qwen4::StepInputs inputs;
   COOKILLM_ASSIGN_OR_RETURN(inputs, inputs_for(n, k));
   TensorView out;
@@ -220,10 +250,16 @@ Result<std::vector<float>> Qwen4Session::step(std::span<const int> seqs,
     }
     return backend_->copy_to_host(logits.data(), out.data(), logits.size() * sizeof(float));
   }();
-  // `host` is read by the uploads until the backend is done.
-  const Status synced = backend_->synchronize();
-  COOKILLM_RETURN_IF_ERROR(status);
-  COOKILLM_RETURN_IF_ERROR(synced);
+  if (status.is_ok() && logits.empty()) {
+    // Nothing to read back: the step runs on while the caller prepares the next one. `host` is
+    // read by the uploads until the backend is done, so the session keeps it until then.
+    pending_ = Pending{index, std::move(host)};
+  } else {
+    // `host` is read by the uploads until the backend is done.
+    const Status synced = backend_->synchronize();
+    COOKILLM_RETURN_IF_ERROR(status);
+    COOKILLM_RETURN_IF_ERROR(device_failure(index, synced));
+  }
   for (std::size_t i = 0; i < seqs.size(); ++i) {
     sequences_[static_cast<std::size_t>(seqs[i])].tokens.push_back(ids[i]);
   }
