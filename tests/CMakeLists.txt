@@ -92,6 +92,7 @@ gtest_discover_tests(cookillm_kernel_tests)
 add_executable(cookillm_runtime_tests
   runtime/sampler_test.cpp
   runtime/batch_scheduler_test.cpp
+  runtime/recording_cache_test.cpp
   runtime/sequences_test.cpp
   runtime/logprobs_test.cpp
   runtime/step_tokens_test.cpp)

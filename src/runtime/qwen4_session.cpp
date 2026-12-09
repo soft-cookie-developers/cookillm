@@ -250,15 +250,8 @@ Result<std::vector<float>> Qwen4Session::step(std::span<const int> seqs,
   std::vector<float> logits(static_cast<std::size_t>(k * model_->vocab()));
   const Status status = [&]() -> Status {
     COOKILLM_RETURN_IF_ERROR(qwen4::upload_step(*backend_, host, inputs));
-    if (!backend_->can_record()) {
-      COOKILLM_RETURN_IF_ERROR(enqueue());
-    } else {
-      std::unique_ptr<Recording>& recording = recordings_[{{n, k}, host.long_runs}];
-      if (recording == nullptr) {
-        COOKILLM_ASSIGN_OR_RETURN(recording, backend_->record(enqueue));
-      }
-      COOKILLM_RETURN_IF_ERROR(backend_->replay(*recording));
-    }
+    // The step before is done (finish_pending above), so a recording can be forgotten here.
+    COOKILLM_RETURN_IF_ERROR(recordings_.run(*backend_, {{n, k}, host.long_runs}, enqueue));
     if (logits.empty()) {
       return Status::ok();
     }
