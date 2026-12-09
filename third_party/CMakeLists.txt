@@ -10,4 +10,5 @@ target_include_directories(cookillm_ggml SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE
 
 if(COOKILLM_ENABLE_CUDA)
   add_subdirectory(marlin)
+  add_subdirectory(ggml)
 endif()

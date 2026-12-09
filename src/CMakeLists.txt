@@ -51,6 +51,7 @@ add_library(cookillm_kernels STATIC
   kernels/checks.cpp
   kernels/dequant.cpp
   kernels/ggml_matvec.cpp
+  kernels/ggml_matmul.cpp
   kernels/linear.cpp
   kernels/embedding.cpp
   kernels/norm.cpp
@@ -74,6 +75,7 @@ add_library(cookillm_kernels STATIC
   kernels/host/dequant_int4.cpp
   kernels/host/ggml_dequant.cpp
   kernels/host/ggml_matvec.cpp
+  kernels/host/ggml_matmul.cpp
   kernels/host/int4_linear.cpp
   kernels/host/embedding.cpp
   kernels/host/norm.cpp
@@ -99,6 +101,7 @@ if(COOKILLM_ENABLE_CUDA)
     kernels/cuda/dequant_int4.cu
     kernels/cuda/ggml_dequant.cu
     kernels/cuda/ggml_matvec.cu
+    kernels/cuda/ggml_matmul.cu
     kernels/cuda/int4_linear.cu
     kernels/cuda/embedding.cu
     kernels/cuda/norm.cu
@@ -125,11 +128,13 @@ if(COOKILLM_ENABLE_CUDA)
     kernels/cuda/marlin/marlin_kernels_m2.cu
     kernels/cuda/marlin/marlin_kernels_m3.cu
     kernels/cuda/marlin/marlin_kernels_m4.cu)
-  target_link_libraries(cookillm_kernels PUBLIC cookillm_core_cuda PRIVATE cookillm_marlin)
-  # The ported llama.cpp matrix-vector kernels round as llama.cpp's build does, which compiles its
-  # CUDA code with -use_fast_math (approximate division, subnormals flushed to zero).
-  set_source_files_properties(kernels/cuda/ggml_matvec.cu PROPERTIES COMPILE_OPTIONS
-                              "$<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math>")
+  target_link_libraries(cookillm_kernels PUBLIC cookillm_core_cuda PRIVATE cookillm_marlin
+                                                                          cookillm_ggml_cuda)
+  # The ported llama.cpp matrix-vector kernels and the SwiGLU after llama.cpp's matrix kernels round
+  # as llama.cpp's build does, which compiles its CUDA code with -use_fast_math (approximate
+  # division, subnormals flushed to zero).
+  set_source_files_properties(kernels/cuda/ggml_matvec.cu kernels/cuda/ggml_matmul.cu
+                              PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math>")
 endif()
 
 # Model-level pieces: moving checkpoint tensors onto a backend and the blocks of a layer.
