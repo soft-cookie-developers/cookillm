@@ -62,6 +62,7 @@ add_library(cookillm_kernels STATIC
   kernels/int8_linear.cpp
   kernels/f32_linear.cpp
   kernels/f32_norm.cpp
+  kernels/f32_norm_rope.cpp
   kernels/f32_activation.cpp
   kernels/f32_rope.cpp
   kernels/hyper_connection.cpp
@@ -109,6 +110,7 @@ if(COOKILLM_ENABLE_CUDA)
     kernels/cuda/int8_linear.cu
     kernels/cuda/f32_linear.cu
     kernels/cuda/f32_norm.cu
+    kernels/cuda/f32_norm_rope.cu
     kernels/cuda/f32_activation.cu
     kernels/cuda/f32_rope.cu
     kernels/cuda/hyper_connection.cu

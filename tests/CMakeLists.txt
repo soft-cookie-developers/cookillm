@@ -73,7 +73,9 @@ add_executable(cookillm_kernel_tests
   kernels/int8_linear_test.cpp
   kernels/qsa_indexer_test.cpp
   kernels/qwen4_kernels_test.cpp
+  model/qwen4_linear_test.cpp
   model/weights_test.cpp
+  io/gguf_writer.cpp
   io/safetensors_writer.cpp)
 target_include_directories(cookillm_kernel_tests PRIVATE core io)
 target_link_libraries(cookillm_kernel_tests

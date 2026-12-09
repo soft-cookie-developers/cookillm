@@ -17,7 +17,8 @@ namespace cookillm {
 // Writes the new keys and values: cache[slots[t], positions[t]] = k[t] and v[t], rounded to
 // binary16.
 //
-//   k, v       F32 [n, kv_heads, head_dim], contiguous
+//   k, v       F32 [n, kv_heads, head_dim]; only the values of a head need be adjacent, so each
+//              may be some heads of a wider projection
 //   slots      I32 [n], positions I32 [n]
 Status write_kv_f16(Backend& backend, const TensorView& k_cache, const TensorView& v_cache,
                     const TensorView& k, const TensorView& v, const TensorView& slots,

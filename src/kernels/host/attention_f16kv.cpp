@@ -25,18 +25,24 @@ Status check_row(std::int32_t slot, std::int32_t position, const TensorView& cac
 Status write_kv_f16(const TensorView& k_cache, const TensorView& v_cache, const TensorView& k,
                     const TensorView& v, const TensorView& slots, const TensorView& positions) {
   const std::int64_t n = k.shape()[0];
-  const std::int64_t row = k.shape()[1] * k.shape()[2];
+  const std::int64_t heads = k.shape()[1];
+  const std::int64_t dim = k.shape()[2];
+  const std::int64_t row = heads * dim;
   const std::int64_t capacity = k_cache.shape()[1];
   const auto* slot_ids = static_cast<const std::int32_t*>(slots.data());
   const auto* pos = static_cast<const std::int32_t*>(positions.data());
   for (std::int64_t t = 0; t < n; ++t) {
     COOKILLM_RETURN_IF_ERROR(check_row(slot_ids[t], pos[t], k_cache));
     const std::int64_t at = (slot_ids[t] * capacity + pos[t]) * row;
-    for (std::int64_t i = 0; i < row; ++i) {
-      static_cast<std::uint16_t*>(k_cache.data())[at + i] =
-          float_to_f16_bits(static_cast<const float*>(k.data())[t * row + i]);
-      static_cast<std::uint16_t*>(v_cache.data())[at + i] =
-          float_to_f16_bits(static_cast<const float*>(v.data())[t * row + i]);
+    for (std::int64_t h = 0; h < heads; ++h) {
+      const float* kh =
+          static_cast<const float*>(k.data()) + t * k.strides()[0] + h * k.strides()[1];
+      const float* vh =
+          static_cast<const float*>(v.data()) + t * v.strides()[0] + h * v.strides()[1];
+      for (std::int64_t i = 0; i < dim; ++i) {
+        static_cast<std::uint16_t*>(k_cache.data())[at + h * dim + i] = float_to_f16_bits(kh[i]);
+        static_cast<std::uint16_t*>(v_cache.data())[at + h * dim + i] = float_to_f16_bits(vh[i]);
+      }
     }
   }
   return Status::ok();

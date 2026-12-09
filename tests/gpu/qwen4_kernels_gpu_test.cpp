@@ -15,6 +15,7 @@
 #include "kernels/f32_activation.hpp"
 #include "kernels/f32_linear.hpp"
 #include "kernels/f32_norm.hpp"
+#include "kernels/f32_norm_rope.hpp"
 #include "kernels/f32_rope.hpp"
 #include "kernels/gated_delta_f32.hpp"
 #include "kernels/ggml_matvec.hpp"
@@ -416,6 +417,40 @@ TEST_F(Qwen4KernelsGpu, DeltaNetConvolutionAndStateOverSteps) {
   }
 }
 
+// The fused norm and rotation give rms_norm_f32 and then rope_neox_f32's floats exactly, on heads
+// read from a wider projection, with one weight for every head or one per head, and with values
+// past the rotation.
+TEST_F(Qwen4KernelsGpu, NormRopeEqualsNormThenRope) {
+  const std::int64_t n = 3, heads = 4, dim = 128, width = 1664;
+  Buffer projected = random({n, width}, 60, 3.0f);
+  Buffer positions = ints({7, 2051, 150000});
+  for (const std::int64_t weight_rows : {std::int64_t{1}, heads}) {
+    SCOPED_TRACE("weight rows " + std::to_string(weight_rows));
+    Buffer weight = random({weight_rows, dim}, 61);
+    const TensorView in = device_strided(projected, 1152, {n, heads, dim}, {width, dim, 1});
+    Buffer fused = zeros({n, heads, dim});
+    Buffer apart = zeros({n, heads, dim});
+    ASSERT_TRUE(rms_norm_rope_f32(gpu_, device(fused), in, device(weight), 1e-6f, device(positions),
+                                  64, 1.0e7f)
+                    .is_ok());
+    ASSERT_TRUE(rms_norm_f32(gpu_, device(apart), in, device(weight), 1e-6f).is_ok());
+    ASSERT_TRUE(rope_neox_f32(gpu_, device(apart), device(positions), 64, 1.0e7f).is_ok());
+    EXPECT_EQ(device_values<float>(fused), device_values<float>(apart));
+
+    // The host's rotation agrees within rounding where the angles are small enough for float
+    // sin and cos to agree; NeoxRopeAtNearAndFarPositions covers the same range.
+    Buffer near = ints({7, 2051, 1999});
+    ASSERT_TRUE(
+        rms_norm_rope_f32(gpu_, device(fused), in, device(weight), 1e-6f, device(near), 64, 1.0e7f)
+            .is_ok());
+    ASSERT_TRUE(rms_norm_rope_f32(cpu_, host(fused),
+                                  host_strided(projected, 1152, {n, heads, dim}, {width, dim, 1}),
+                                  host(weight), 1e-6f, host(near), 64, 1.0e7f)
+                    .is_ok());
+    expect_close(fused, 64.0f);
+  }
+}
+
 TEST_F(Qwen4KernelsGpu, NeoxRopeAtNearAndFarPositions) {
   Buffer x = random({2, 16, 256}, 50);
   Buffer positions = ints({5, 2000});
@@ -435,12 +470,17 @@ TEST_F(Qwen4KernelsGpu, AttentionOverTwoSlotsOfDifferentLengths) {
   for (std::int32_t step = 0; step < 40; ++step) {
     const std::int32_t second = std::max(0, step - 7);
     Buffer positions = ints({step, second});
+    // k whole, v two heads of a wider projection.
     Buffer k = random({2, kv_heads, d}, 100 + step, 2.0f);
-    Buffer v = random({2, kv_heads, d}, 200 + step);
-    ASSERT_TRUE(write_kv_f16(cpu_, host(k_cache), host(v_cache), host(k), host(v), host(slots),
+    Buffer projected = random({2, 3 * kv_heads * d}, 200 + step);
+    const Dims v_shape({2, kv_heads, d});
+    const Dims v_strides({3 * kv_heads * d, d, 1});
+    ASSERT_TRUE(write_kv_f16(cpu_, host(k_cache), host(v_cache), host(k),
+                             host_strided(projected, kv_heads * d, v_shape, v_strides), host(slots),
                              host(positions))
                     .is_ok());
-    ASSERT_TRUE(write_kv_f16(gpu_, device(k_cache), device(v_cache), device(k), device(v),
+    ASSERT_TRUE(write_kv_f16(gpu_, device(k_cache), device(v_cache), device(k),
+                             device_strided(projected, kv_heads * d, v_shape, v_strides),
                              device(slots), device(positions))
                     .is_ok());
     if (step % 13 != 12) {

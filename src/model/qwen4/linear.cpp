@@ -75,6 +75,62 @@ Result<Matrix> load_matrix(Backend& backend, DeviceArena& arena, const GgufCheck
   return m;
 }
 
+Result<Matrix> load_stacked(Backend& backend, DeviceArena& arena, const GgufCheckpoint& checkpoint,
+                            std::span<const StackedPart> parts, std::int64_t cols) {
+  if (parts.empty()) {
+    return invalid("a stack needs at least one tensor");
+  }
+  std::vector<GgufCheckpointTensor> tensors;
+  Matrix m;
+  m.cols = cols;
+  for (const StackedPart& part : parts) {
+    GgufCheckpointTensor tensor;
+    COOKILLM_ASSIGN_OR_RETURN(tensor, find(checkpoint, part.name));
+    const GgufTensorInfo& info = *tensor.info;
+    if (info.dims != std::vector<std::uint64_t>{static_cast<std::uint64_t>(cols),
+                                                static_cast<std::uint64_t>(part.rows)}) {
+      return invalid(part.name + " has shape " + dims_string(info.dims) + ", expected [" +
+                     std::to_string(cols) + "," + std::to_string(part.rows) + "]");
+    }
+    if (!tensors.empty() && info.type != m.type) {
+      return invalid(part.name + " is " + std::string(ggml_type_name(info.type)) + ", but " +
+                     parts.front().name + " is " + std::string(ggml_type_name(m.type)) +
+                     ": a stack shares one type");
+    }
+    m.type = info.type;
+    m.rows += part.rows;
+    tensors.push_back(tensor);
+  }
+  if (m.quantized() && !ggml_matvec_supports(m.type)) {
+    return invalid(parts.front().name + " is " + std::string(ggml_type_name(m.type)) +
+                   ", which the products do not run");
+  }
+  std::size_t total = 0;
+  for (const GgufCheckpointTensor& tensor : tensors) {
+    total += tensor.info->nbytes;
+  }
+  void* data = nullptr;
+  COOKILLM_ASSIGN_OR_RETURN(data, arena.allocate(total));
+  std::size_t offset = 0;
+  for (const GgufCheckpointTensor& tensor : tensors) {
+    const std::span<const std::byte> bytes = tensor.shard->data(*tensor.info);
+    COOKILLM_RETURN_IF_ERROR(
+        backend.copy_to_device(static_cast<std::byte*>(data) + offset, bytes.data(), bytes.size()));
+    offset += bytes.size();
+  }
+  if (m.quantized()) {
+    const auto row_bytes = static_cast<std::int64_t>(total) / m.rows;
+    COOKILLM_ASSIGN_OR_RETURN(
+        m.data,
+        TensorView::contiguous(data, DType::kU8, Dims({m.rows, row_bytes}), backend.device()));
+  } else {
+    const DType dtype = m.type == GgmlType::kBF16 ? DType::kBF16 : DType::kF32;
+    COOKILLM_ASSIGN_OR_RETURN(
+        m.data, TensorView::contiguous(data, dtype, Dims({m.rows, m.cols}), backend.device()));
+  }
+  return m;
+}
+
 Result<ExpertMatrices> load_experts(Backend& backend, DeviceArena& arena,
                                     const GgufCheckpoint& checkpoint, const std::string& name,
                                     std::int64_t experts, std::int64_t rows, std::int64_t cols) {

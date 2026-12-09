@@ -80,15 +80,24 @@ TEST_F(QsaIndexerGpu, WritesAndPoolsKeysAsTheHostDoes) {
     if (step > 0 && step < 3) {
       continue; // slot 0 waits, then starts at position 0 on step 3
     }
-    std::vector<float> keys = random_values(2 * kDim, 100 + step);
+    // The keys are 128 columns of a wider projection row.
+    constexpr std::int64_t kWidth = 3 * kDim;
+    std::vector<float> keys = random_values(2 * kWidth, 100 + step);
+    const auto key_view = [](void* data, Device device) {
+      return TensorView::strided(static_cast<float*>(data) + kDim, DType::kF32, Dims({2, kDim}),
+                                 Dims({kWidth, 1}), device)
+          .value();
+    };
     ASSERT_TRUE(qsa_write_keys(cpu_, host_view(host_cache, DType::kF16, shape),
-                               host_view(keys, DType::kF32, Dims({2, kDim})),
+                               key_view(keys.data(), Device::kHost),
                                host_view(slot_ids, DType::kI32, Dims({2})),
                                host_view(positions, DType::kI32, Dims({2})),
                                host_view(norm, DType::kF32, Dims({1, kDim})), 1e-6f, kRatio, rotary,
                                1e7f)
                     .is_ok());
-    ASSERT_TRUE(qsa_write_keys(gpu_, device_cache, device_copy(keys, DType::kF32, Dims({2, kDim})),
+    ASSERT_TRUE(qsa_write_keys(gpu_, device_cache,
+                               key_view(device_copy(keys, DType::kF32, Dims({2, kWidth})).data(),
+                                        Device::kCuda),
                                device_slots, device_copy(positions, DType::kI32, Dims({2})),
                                device_norm, 1e-6f, kRatio, rotary, 1e7f)
                     .is_ok());

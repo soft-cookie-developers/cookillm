@@ -15,6 +15,7 @@
 namespace cookillm {
 
 using kernel_checks::check_shape;
+using kernel_checks::check_strided_rows;
 using kernel_checks::check_tensor;
 using kernel_checks::invalid;
 using kernel_checks::unsupported;
@@ -43,8 +44,8 @@ Status write_kv_f16(Backend& backend, const TensorView& k_cache, const TensorVie
                     const TensorView& positions) {
   constexpr const char* kName = "write_kv_f16";
   COOKILLM_RETURN_IF_ERROR(check_caches(backend, k_cache, v_cache, kName));
-  COOKILLM_RETURN_IF_ERROR(check_tensor(backend, k, kName, "k", DType::kF32, 3));
-  COOKILLM_RETURN_IF_ERROR(check_tensor(backend, v, kName, "v", DType::kF32, 3));
+  COOKILLM_RETURN_IF_ERROR(check_strided_rows(backend, k, kName, "k", DType::kF32, 3));
+  COOKILLM_RETURN_IF_ERROR(check_strided_rows(backend, v, kName, "v", DType::kF32, 3));
   const std::int64_t n = k.shape()[0];
   COOKILLM_RETURN_IF_ERROR(
       check_shape(k, Dims({n, k_cache.shape()[2], k_cache.shape()[3]}), kName, "k"));

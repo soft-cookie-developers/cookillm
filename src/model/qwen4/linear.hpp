@@ -12,6 +12,7 @@
 #include "io/gguf_checkpoint.hpp"
 
 #include <cstdint>
+#include <span>
 #include <string>
 
 namespace cookillm::qwen4 {
@@ -41,6 +42,19 @@ struct ExpertMatrices {
 // the products run, or when `rows` (if given, as -1 otherwise) or `cols` disagree.
 Result<Matrix> load_matrix(Backend& backend, DeviceArena& arena, const GgufCheckpoint& checkpoint,
                            const std::string& name, std::int64_t rows, std::int64_t cols);
+
+// One tensor of a stack: its name and the rows it must have.
+struct StackedPart {
+  std::string name;
+  std::int64_t rows = 0;
+};
+
+// Copies the checkpoint tensors `parts`, which share a type and `cols`, into `arena` as one
+// matrix, their rows one after another in order. A product with it computes every row as the
+// product with its own tensor does, so its output holds those products side by side: one launch
+// for matrices that multiply the same activations.
+Result<Matrix> load_stacked(Backend& backend, DeviceArena& arena, const GgufCheckpoint& checkpoint,
+                            std::span<const StackedPart> parts, std::int64_t cols);
 
 // Copies the expert tensor `name` (ggml shape [cols, rows, experts]) into `arena`.
 Result<ExpertMatrices> load_experts(Backend& backend, DeviceArena& arena,

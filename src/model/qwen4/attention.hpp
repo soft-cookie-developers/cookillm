@@ -24,18 +24,19 @@
 
 namespace cookillm::qwen4 {
 
-// The indexer that picks the positions a query reads.
+// The norms of the indexer that picks the positions a query reads; its projections are part of
+// Attention::kv_index.
 struct Indexer {
-  Matrix q;          // hidden to indexer_heads * indexer_dim
-  Matrix k;          // hidden to indexer_dim
   TensorView q_norm; // F32 [1, indexer_dim]
   TensorView k_norm; // F32 [1, indexer_dim]
 };
 
 struct Attention {
-  Matrix q;          // hidden to heads * 2 * head_dim
-  Matrix k;          // hidden to kv_heads * head_dim
-  Matrix v;          // hidden to kv_heads * head_dim
+  Matrix q; // hidden to heads * 2 * head_dim
+  // The products of the same activations, stacked into one: hidden to the key (kv_heads *
+  // head_dim), the value (as wide), the indexer key (indexer_dim) and the indexer query
+  // (indexer_heads * indexer_dim), in that order.
+  Matrix kv_index;
   Matrix o;          // heads * head_dim to hidden
   TensorView q_norm; // F32 [1, head_dim]
   TensorView k_norm; // F32 [1, head_dim]
