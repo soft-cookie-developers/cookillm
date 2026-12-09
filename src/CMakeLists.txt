@@ -17,17 +17,18 @@ target_include_directories(cookillm_core PUBLIC
   ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_link_libraries(cookillm_core PRIVATE cookillm_warnings)
 
-# The CUDA backend: error checks, the cudaMalloc allocator, streams, the backend class and build
-# info.
+# The CUDA backend: error checks, the cudaMalloc allocator, streams, the cuBLAS handle, the
+# backend class and build info.
 if(COOKILLM_ENABLE_CUDA)
   add_library(cookillm_core_cuda STATIC
     core/cuda_check.cpp
     core/cuda_allocator.cpp
     core/stream.cpp
+    core/cublas_handle.cpp
     core/cuda_backend.cpp
     core/cuda_build_info.cu)
   target_link_libraries(cookillm_core_cuda
-    PUBLIC cookillm_core CUDA::cudart
+    PUBLIC cookillm_core CUDA::cudart CUDA::cublas
     PRIVATE cookillm_warnings)
 endif()
 
@@ -62,6 +63,7 @@ add_library(cookillm_kernels STATIC
   kernels/gated_delta.cpp
   kernels/int8_linear.cpp
   kernels/f32_linear.cpp
+  kernels/f32_matmul.cpp
   kernels/f32_norm.cpp
   kernels/f32_norm_rope.cpp
   kernels/f32_activation.cpp
@@ -86,6 +88,7 @@ add_library(cookillm_kernels STATIC
   kernels/host/gated_delta.cpp
   kernels/host/int8_linear.cpp
   kernels/host/f32_linear.cpp
+  kernels/host/f32_matmul.cpp
   kernels/host/f32_norm.cpp
   kernels/host/f32_activation.cpp
   kernels/host/f32_rope.cpp
@@ -112,6 +115,7 @@ if(COOKILLM_ENABLE_CUDA)
     kernels/cuda/gated_delta.cu
     kernels/cuda/int8_linear.cu
     kernels/cuda/f32_linear.cu
+    kernels/cuda/f32_matmul.cu
     kernels/cuda/f32_norm.cu
     kernels/cuda/f32_norm_rope.cu
     kernels/cuda/f32_activation.cu
