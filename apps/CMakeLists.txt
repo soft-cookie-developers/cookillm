@@ -23,6 +23,9 @@ target_link_libraries(cookillm-generate PRIVATE cookillm_app_common cookillm_war
 add_executable(cookillm-score score/main.cpp score/options.cpp)
 target_link_libraries(cookillm-score PRIVATE cookillm_app_common cookillm_warnings)
 
+add_executable(cookillm-perplexity perplexity/main.cpp perplexity/options.cpp)
+target_link_libraries(cookillm-perplexity PRIVATE cookillm_app_common cookillm_warnings)
+
 # Timing of kernels on synthetic inputs of Qwen4's shape, beside llama.cpp's.
 if(COOKILLM_ENABLE_CUDA)
   add_executable(cookillm-bench-attention-prefill bench/attention_prefill.cpp)

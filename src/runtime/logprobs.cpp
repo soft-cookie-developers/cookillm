@@ -37,4 +37,30 @@ Result<std::vector<TokenLogprob>> top_logprobs(std::span<const float> logits, in
   return all;
 }
 
+Result<PositionScore> score_position(std::span<const float> logits, std::int32_t next) {
+  if (next < 0 || static_cast<std::size_t>(next) >= logits.size()) {
+    return Status(StatusCode::kInvalidArgument, "score_position: token " + std::to_string(next) +
+                                                    " is outside " + std::to_string(logits.size()) +
+                                                    " logits");
+  }
+  PositionScore score;
+  float largest = -INFINITY;
+  for (std::size_t i = 0; i < logits.size(); ++i) {
+    if (std::isnan(logits[i])) {
+      return Status(StatusCode::kInvalidArgument, "score_position: the logits hold a NaN");
+    }
+    if (logits[i] > largest) {
+      largest = logits[i];
+      score.top1 = static_cast<std::int32_t>(i);
+    }
+  }
+  double sum = 0.0;
+  for (const float logit : logits) {
+    sum += std::exp(static_cast<double>(logit) - largest);
+  }
+  score.logprob =
+      static_cast<double>(logits[static_cast<std::size_t>(next)]) - largest - std::log(sum);
+  return score;
+}
+
 } // namespace cookillm
