@@ -28,22 +28,26 @@ struct MmvqRef {
   std::int64_t cols = 0;
   std::int64_t rows = 0;
   std::int64_t row_bytes = 0;
-  std::vector<std::uint8_t> weights; // [rows, row_bytes]
+  std::vector<std::uint8_t> weights;    // [rows, row_bytes]
+  std::vector<std::uint8_t> up_weights; // the next rows of the tensor, the up half of the SwiGLU
   std::vector<MmvqCase> plain;
+  std::vector<MmvqCase> glu; // silu(weights . x) * (up_weights . x), one case per column count
 
-  // Experts cut out of the first 3D tensor of the type, when it has one.
+  // Experts cut out of the first 3D tensor of the type and row length, when it has one.
   std::string expert_tensor;
   std::int64_t expert_cols = 0;
   std::int64_t expert_row_bytes = 0;
   std::int64_t expert_rows = 0;
   std::int64_t experts = 0;
   std::int64_t slots = 0;
-  std::vector<std::uint8_t> expert_weights; // [experts, expert_rows, expert_row_bytes]
+  std::vector<std::uint8_t> expert_weights;    // [experts, expert_rows, expert_row_bytes]
+  std::vector<std::uint8_t> expert_up_weights; // the next expert_rows rows of each expert
   std::vector<MmvqCase> expert_cases;
+  std::vector<MmvqCase> expert_glu_cases; // the SwiGLU form of each expert case, in order
 };
 
-// One reference per block type in the checkpoint. kNotFound says what is missing (host.env
-// settings or reference files), for a test to skip with.
+// One reference per block type and row length in the checkpoint. kNotFound says what is missing
+// (host.env settings or reference files), for a test to skip with.
 Result<std::vector<MmvqRef>> load_mmvq_refs();
 
 } // namespace cookillm::testing

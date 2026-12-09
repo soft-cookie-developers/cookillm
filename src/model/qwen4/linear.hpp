@@ -69,4 +69,17 @@ Status linear(Backend& backend, DeviceArena& scratch, const TensorView& out, con
 Status expert_linear(Backend& backend, const TensorView& out, const TensorView& q8,
                      const TensorView& ids, const ExpertMatrices& experts);
 
+// out (F32 [n, rows]) = silu(in times gate transposed) * (in times up transposed), the first half
+// of a SwiGLU feed-forward. Two quantized matrices of one type run as one fused product, as
+// llama.cpp runs them; other pairs as two products and swiglu_f32. `q8` as for linear.
+Status swiglu_linear(Backend& backend, DeviceArena& scratch, const TensorView& out,
+                     const TensorView& in, const Matrix& gate, const Matrix& up,
+                     const TensorView& q8 = TensorView());
+
+// out (F32 [n, slots, rows]) = silu(gate) * up for the experts ids chooses, as expert_linear
+// chooses them; fused when gate and up share a type.
+Status expert_swiglu_linear(Backend& backend, DeviceArena& scratch, const TensorView& out,
+                            const TensorView& q8, const TensorView& ids, const ExpertMatrices& gate,
+                            const ExpertMatrices& up);
+
 } // namespace cookillm::qwen4

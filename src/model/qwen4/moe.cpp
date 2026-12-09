@@ -1,6 +1,5 @@
 #include "model/qwen4/moe.hpp"
 
-#include "kernels/f32_activation.hpp"
 #include "kernels/ggml_matvec.hpp"
 #include "kernels/moe_routing.hpp"
 
@@ -61,14 +60,10 @@ Status moe_decode(Backend& backend, DeviceArena& scratch, const TensorView& out,
     TensorView x_q8;
     COOKILLM_ASSIGN_OR_RETURN(
         x_q8, TensorView::contiguous(q8.data(), DType::kU8, Dims({n, 1, q8.shape()[1]}), device));
-    const Dims hidden_shape({n, k, ffn});
     TensorView gate;
-    COOKILLM_ASSIGN_OR_RETURN(gate, allocate(backend, scratch, DType::kF32, hidden_shape));
-    TensorView up;
-    COOKILLM_ASSIGN_OR_RETURN(up, allocate(backend, scratch, DType::kF32, hidden_shape));
-    COOKILLM_RETURN_IF_ERROR(expert_linear(backend, gate, x_q8, ids, layer.gate));
-    COOKILLM_RETURN_IF_ERROR(expert_linear(backend, up, x_q8, ids, layer.up));
-    COOKILLM_RETURN_IF_ERROR(swiglu_f32(backend, gate, gate, up));
+    COOKILLM_ASSIGN_OR_RETURN(gate, allocate(backend, scratch, DType::kF32, Dims({n, k, ffn})));
+    COOKILLM_RETURN_IF_ERROR(
+        expert_swiglu_linear(backend, scratch, gate, x_q8, ids, layer.gate, layer.up));
     TensorView act_rows;
     COOKILLM_ASSIGN_OR_RETURN(
         act_rows, TensorView::contiguous(gate.data(), DType::kF32, Dims({n * k, ffn}), device));
@@ -83,14 +78,11 @@ Status moe_decode(Backend& backend, DeviceArena& scratch, const TensorView& out,
                               allocate(backend, scratch, DType::kF32, Dims({n, k, config.hidden})));
     COOKILLM_RETURN_IF_ERROR(expert_linear(backend, routed, act_q8_slots, ids, layer.down));
 
-    const Dims shared_shape({n, config.shared_ffn});
     TensorView shared_gate;
-    COOKILLM_ASSIGN_OR_RETURN(shared_gate, allocate(backend, scratch, DType::kF32, shared_shape));
-    TensorView shared_up;
-    COOKILLM_ASSIGN_OR_RETURN(shared_up, allocate(backend, scratch, DType::kF32, shared_shape));
-    COOKILLM_RETURN_IF_ERROR(linear(backend, scratch, shared_gate, x, layer.shared_gate, q8));
-    COOKILLM_RETURN_IF_ERROR(linear(backend, scratch, shared_up, x, layer.shared_up, q8));
-    COOKILLM_RETURN_IF_ERROR(swiglu_f32(backend, shared_gate, shared_gate, shared_up));
+    COOKILLM_ASSIGN_OR_RETURN(
+        shared_gate, allocate(backend, scratch, DType::kF32, Dims({n, config.shared_ffn})));
+    COOKILLM_RETURN_IF_ERROR(
+        swiglu_linear(backend, scratch, shared_gate, x, layer.shared_gate, layer.shared_up, q8));
     TensorView shared;
     COOKILLM_ASSIGN_OR_RETURN(shared,
                               allocate(backend, scratch, DType::kF32, Dims({n, config.hidden})));

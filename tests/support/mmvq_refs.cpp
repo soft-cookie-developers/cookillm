@@ -99,12 +99,18 @@ Result<std::vector<MmvqRef>> load_mmvq_refs() {
         ggml_row_bytes(ref.type, static_cast<std::uint64_t>(ref.cols)).value());
     COOKILLM_RETURN_IF_ERROR(
         append_rows(checkpoint, ref.tensor, 0, ref.rows, ref.row_bytes, ref.weights));
+    COOKILLM_RETURN_IF_ERROR(
+        append_rows(checkpoint, ref.tensor, ref.rows, ref.rows, ref.row_bytes, ref.up_weights));
     for (const auto& n : manifest.at("plain_cols")) {
       const auto cols = n.get<std::int64_t>();
       MmvqCase c;
       COOKILLM_ASSIGN_OR_RETURN(
           c, read_case(dir / (stem + ".plain.n" + std::to_string(cols)), 1, cols));
       ref.plain.push_back(std::move(c));
+      MmvqCase g;
+      COOKILLM_ASSIGN_OR_RETURN(g,
+                                read_case(dir / (stem + ".glu.n" + std::to_string(cols)), 1, cols));
+      ref.glu.push_back(std::move(g));
     }
 
     if (manifest.contains("experts")) {
@@ -117,9 +123,13 @@ Result<std::vector<MmvqRef>> load_mmvq_refs() {
       ref.slots = e.at("slots").get<std::int64_t>();
       const auto rows_per_expert = e.at("rows_per_expert").get<std::int64_t>();
       for (const auto& expert : e.at("experts")) {
-        COOKILLM_RETURN_IF_ERROR(
-            append_rows(checkpoint, ref.expert_tensor, expert.get<std::int64_t>() * rows_per_expert,
-                        ref.expert_rows, ref.expert_row_bytes, ref.expert_weights));
+        const std::int64_t first_row = expert.get<std::int64_t>() * rows_per_expert;
+        COOKILLM_RETURN_IF_ERROR(append_rows(checkpoint, ref.expert_tensor, first_row,
+                                             ref.expert_rows, ref.expert_row_bytes,
+                                             ref.expert_weights));
+        COOKILLM_RETURN_IF_ERROR(append_rows(checkpoint, ref.expert_tensor,
+                                             first_row + ref.expert_rows, ref.expert_rows,
+                                             ref.expert_row_bytes, ref.expert_up_weights));
         ++ref.experts;
       }
       for (const auto& c_json : e.at("cases")) {
@@ -130,7 +140,14 @@ Result<std::vector<MmvqRef>> load_mmvq_refs() {
                                                       ".t" + std::to_string(tokens)),
                                                n_in, tokens));
         c.ids = c_json.at("ids").get<std::vector<std::int32_t>>();
+        MmvqCase g;
+        COOKILLM_ASSIGN_OR_RETURN(g,
+                                  read_case(dir / (stem + ".experts_glu.in" + std::to_string(n_in) +
+                                                   ".t" + std::to_string(tokens)),
+                                            n_in, tokens));
+        g.ids = c.ids;
         ref.expert_cases.push_back(std::move(c));
+        ref.expert_glu_cases.push_back(std::move(g));
       }
     }
     refs.push_back(std::move(ref));
