@@ -48,11 +48,7 @@ Result<ordered_json> reply(const cookillm::Tokenizer& tokenizer, const cookillm:
     }
     cookillm::ChatRenderOptions options;
     options.add_generation_prompt = request.value("add_generation_prompt", true);
-    const ordered_json variables = request.value("variables", ordered_json::object());
-    if (variables.contains("enable_thinking") && variables["enable_thinking"].is_boolean()) {
-      options.enable_thinking = variables["enable_thinking"].get<bool>();
-    }
-    options.extra_variables_json = variables.dump();
+    options.extra_variables_json = request.value("variables", ordered_json::object()).dump();
     std::string prompt;
     COOKILLM_ASSIGN_OR_RETURN(prompt, chat->render(request["chat"].dump(), options));
     std::vector<std::int32_t> ids;

@@ -23,6 +23,16 @@ endif()
 add_executable(cookillm-generate generate/main.cpp generate/options.cpp)
 target_link_libraries(cookillm-generate PRIVATE cookillm_app_common cookillm_warnings)
 
+# An OpenAI-style chat server: /v1/chat/completions, streamed or not, over the batch scheduler.
+add_executable(cookillm-serve
+  serve/main.cpp
+  serve/options.cpp
+  serve/chat_request.cpp
+  serve/chat_service.cpp
+  serve/openai_api.cpp)
+target_link_libraries(cookillm-serve
+  PRIVATE cookillm_app_common cookillm_text cookillm_httplib cookillm_json cookillm_warnings)
+
 add_executable(cookillm-score score/main.cpp score/options.cpp)
 target_link_libraries(cookillm-score PRIVATE cookillm_app_common cookillm_warnings)
 

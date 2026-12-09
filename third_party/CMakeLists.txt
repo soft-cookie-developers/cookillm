@@ -13,6 +13,17 @@ add_library(cookillm_ggml_abort STATIC ggml/shim/ggml_abort.cpp)
 target_include_directories(cookillm_ggml_abort SYSTEM PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/ggml/upstream/include)
 
+# cpp-httplib 0.70.0, as llama.cpp 7c02357 vendors it (httplib/README.md), without TLS. Built
+# with llama.cpp's settings for a server, and SYSTEM with its warnings off.
+find_package(Threads REQUIRED)
+add_library(cookillm_httplib STATIC httplib/httplib.cpp)
+target_include_directories(cookillm_httplib SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/httplib)
+target_compile_options(cookillm_httplib PRIVATE -w)
+target_compile_definitions(cookillm_httplib PUBLIC
+  CPPHTTPLIB_LISTEN_BACKLOG=512
+  CPPHTTPLIB_TCP_NODELAY=1)
+target_link_libraries(cookillm_httplib PUBLIC Threads::Threads)
+
 # llama.cpp's tokenizer and Jinja engine (llama/README.md).
 add_subdirectory(llama)
 

@@ -1,7 +1,7 @@
 #pragma once
 
 // Choosing the next token from one row of logits, on the host, with vLLM's sampling semantics for
-// temperature and top-p.
+// temperature, top-k and top-p.
 
 #include "core/status.hpp"
 
@@ -18,20 +18,24 @@ struct SamplingParams {
   // The nucleus: in (0, 1], where 1 keeps every token.
   float top_p = 1.0f;
   std::uint64_t seed = 0;
+  // The most probable tokens kept, ties with the last included; 0 keeps every token.
+  int top_k = 0;
 };
 
 class Sampler {
 public:
-  // kInvalidArgument for a negative temperature or a top_p outside (0, 1].
+  // kInvalidArgument for a negative temperature or top_k, or a top_p outside (0, 1].
   static Result<Sampler> create(const SamplingParams& params);
 
   bool greedy() const { return params_.temperature < kGreedyBelow; }
 
   // The next token for `logits` (float32 [vocab]):
   //   greedy  the first index of the largest logit
-  //   else    logits / temperature, then vLLM's top-p: in ascending order of probability, every
-  //           token whose cumulative probability, its own included, is at most 1 - top_p is
-  //           dropped, the most probable never; then a draw from what is left, renormalized.
+  //   else    logits / temperature, then vLLM's top-k: every token less probable than the k-th
+  //           most probable is dropped; then its top-p over what is left, renormalized: in
+  //           ascending order of probability, every token whose cumulative probability, its own
+  //           included, is at most 1 - top_p is dropped, the most probable never; then a draw
+  //           from what is left, renormalized.
   // kInvalidArgument when the logits hold a NaN or are empty.
   Result<std::int32_t> sample(std::span<const float> logits);
 

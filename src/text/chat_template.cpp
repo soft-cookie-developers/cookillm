@@ -118,14 +118,15 @@ Result<std::string> ChatTemplate::render(std::string_view messages_json,
   }
   // The variables of llama.cpp's common_chat_template_direct_apply_impl (common/chat.cpp), in
   // its order: extra variables over the defaults, then the generation prompt.
-  ordered_json variables = {{"messages", messages},
-                            {"bos_token", impl_->bos_text},
-                            {"eos_token", impl_->eos_text},
-                            {"enable_thinking", options.enable_thinking}};
+  ordered_json variables = {
+      {"messages", messages}, {"bos_token", impl_->bos_text}, {"eos_token", impl_->eos_text}};
+  if (options.enable_thinking.has_value()) {
+    variables["enable_thinking"] = *options.enable_thinking;
+  }
   for (const auto& [key, value] : extra.items()) {
     variables[key] = value;
   }
-  if (!options.reasoning_effort.empty()) {
+  if (!options.reasoning_effort.empty() && !variables.contains("reasoning_effort")) {
     variables["reasoning_effort"] = options.reasoning_effort;
   }
   if (options.add_generation_prompt) {

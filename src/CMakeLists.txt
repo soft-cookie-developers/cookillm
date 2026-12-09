@@ -49,7 +49,8 @@ target_link_libraries(cookillm_io
 # Text: the tokenizer and chat template of a checkpoint, through llama.cpp's own code.
 add_library(cookillm_text STATIC
   text/tokenizer.cpp
-  text/chat_template.cpp)
+  text/chat_template.cpp
+  text/text_stream.cpp)
 target_link_libraries(cookillm_text
   PUBLIC cookillm_core cookillm_io
   PRIVATE cookillm_llama_vocab cookillm_llama_jinja cookillm_json cookillm_warnings)
@@ -194,6 +195,7 @@ target_link_libraries(cookillm_qwen4
 add_library(cookillm_runtime STATIC
   runtime/sequences.cpp
   runtime/sampler.cpp
+  runtime/batch_scheduler.cpp
   runtime/logprobs.cpp
   runtime/generator.cpp
   runtime/qwen4_session.cpp

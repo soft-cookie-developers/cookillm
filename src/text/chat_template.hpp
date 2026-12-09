@@ -9,6 +9,7 @@
 #include "text/tokenizer.hpp"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -17,9 +18,12 @@ namespace cookillm {
 struct ChatRenderOptions {
   // End with the opening of the assistant's turn.
   bool add_generation_prompt = true;
-  // The template's enable_thinking variable.
-  bool enable_thinking = true;
-  // Empty, or the level llama.cpp hands the template (for example "high").
+  // The template's enable_thinking variable; unset leaves the template's own default. (llama-server
+  // sets it true unless told otherwise; for Qwen4's template that differs from unset only when
+  // reasoning_effort is "off", which the template refuses beside true.)
+  std::optional<bool> enable_thinking;
+  // Empty, or the level llama.cpp hands the template (for example "high"). A reasoning_effort
+  // among the extra variables comes first.
   std::string reasoning_effort;
   // A JSON object whose keys become template variables beside the others (chat_template_kwargs).
   std::string extra_variables_json = "{}";

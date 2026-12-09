@@ -91,6 +91,7 @@ gtest_discover_tests(cookillm_kernel_tests)
 
 add_executable(cookillm_runtime_tests
   runtime/sampler_test.cpp
+  runtime/batch_scheduler_test.cpp
   runtime/sequences_test.cpp
   runtime/logprobs_test.cpp
   runtime/step_tokens_test.cpp)
@@ -100,7 +101,10 @@ gtest_discover_tests(cookillm_runtime_tests)
 
 # The tokenizer and chat template through llama.cpp's own code: small templates, and the
 # checkpoint's own where host.env names it.
-add_executable(cookillm_text_tests text/chat_template_test.cpp text/tokenizer_test.cpp)
+add_executable(cookillm_text_tests
+  text/chat_template_test.cpp
+  text/tokenizer_test.cpp
+  text/text_stream_test.cpp)
 target_link_libraries(cookillm_text_tests
   PRIVATE cookillm_text cookillm_test_support GTest::gtest_main cookillm_warnings)
 gtest_discover_tests(cookillm_text_tests)
