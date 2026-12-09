@@ -1,8 +1,10 @@
 #include "core/cuda_check.hpp"
 #include "kernels/cuda/launch.hpp"
+#include "kernels/cuda/q4_0_block.cuh"
 #include "kernels/cuda/qsa_indexer.hpp"
 #include "kernels/cuda/rms_norm_row.cuh"
 #include "kernels/cuda/rope_neox.cuh"
+#include "kernels/q4_0.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -82,6 +84,87 @@ __global__ void qsa_write_keys_kernel(__half* cache, const float* keys, std::int
   }
 }
 
+// The q4_0 cache (kernels/q4_0.hpp): a key of `dim` values is dim / 32 blocks, part 0 of a row
+// the raw key and part 1 the pooled key. As llama.cpp does, the raw keys are all stored first and a
+// block is pooled from its members as the cache holds them, so pooling is a second launch.
+__device__ inline std::uint8_t* q4_key(std::uint8_t* cache, std::int64_t slot,
+                                       std::int64_t position, int part, std::int64_t capacity,
+                                       int dim) {
+  return cache + ((slot * capacity + position) * 2 + part) * q4_0_bytes(dim);
+}
+
+// One block of `dim` threads per token; warp w rounds values 32 w to 32 w + 31 of the raw key.
+__global__ void qsa_write_raw_q4_kernel(std::uint8_t* cache, const float* keys,
+                                        std::int64_t key_stride, const std::int32_t* slots,
+                                        const std::int32_t* positions, std::int64_t slot_count,
+                                        std::int64_t capacity, int dim) {
+  const std::int64_t t = blockIdx.x;
+  const std::int32_t slot = slots[t];
+  const std::int32_t pos = positions[t];
+  if (!valid_row(slot, pos, slot_count, capacity)) {
+    return;
+  }
+  quantize_q4_0_warp(keys[t * key_stride + threadIdx.x],
+                     q4_key(cache, slot, pos, 0, capacity, dim) +
+                         threadIdx.x / 32 * kQ4_0BlockBytes);
+}
+
+// One block of `dim` threads per token that completes a block of positions: pools the block's
+// stored raw keys into shared memory, norms and rotates them there, and rounds the result into the
+// token's pooled key.
+__global__ void qsa_pool_q4_kernel(std::uint8_t* cache, const std::int32_t* slots,
+                                   const std::int32_t* positions, std::int64_t slot_count,
+                                   std::int64_t capacity, int dim, const float* norm, float eps,
+                                   int ratio, int half_rotary, float theta_scale) {
+  extern __shared__ float pooled[];
+  const std::int64_t t = blockIdx.x;
+  const std::int32_t slot = slots[t];
+  const std::int32_t pos = positions[t];
+  if (!valid_row(slot, pos, slot_count, capacity) || (pos + 1) % ratio != 0) {
+    return;
+  }
+  const std::int32_t first = pos - ratio + 1;
+  const int i = threadIdx.x;
+  const int block = i / kQ4_0BlockValues;
+  float sum = 0.0f;
+  for (int m = 0; m < ratio; ++m) {
+    const float value =
+        q4_0_value(q4_key(cache, slot, first + m, 0, capacity, dim) + block * kQ4_0BlockBytes,
+                   i % kQ4_0BlockValues);
+    sum = m == 0 ? value : sum + value;
+  }
+  pooled[i] = sum * (1.0f / static_cast<float>(ratio));
+  rms_norm_row(pooled, nullptr, 0, pooled, norm, dim, eps);
+  __syncthreads();
+  if (i < half_rotary) {
+    float x0 = pooled[i];
+    float x1 = pooled[i + half_rotary];
+    rope_neox_pair(x0, x1, static_cast<float>(first), i, theta_scale);
+    pooled[i] = x0;
+    pooled[i + half_rotary] = x1;
+  }
+  __syncthreads();
+  quantize_q4_0_warp(pooled[i],
+                     q4_key(cache, slot, pos, 1, capacity, dim) + block * kQ4_0BlockBytes);
+}
+
+// The pooled keys the scoring reads, of kLanes * 4 values, by format. value(row, i) is value i of
+// the pooled key at row slot * capacity + position.
+struct F16Keys {
+  const __half* data;
+  __device__ float value(std::int64_t row, int i) const {
+    return __half2float(data[(row * 2 + 1) * (kLanes * 4) + i]);
+  }
+};
+
+struct Q4Keys {
+  const std::uint8_t* data;
+  static constexpr std::int64_t kKeyBytes = q4_0_bytes(kLanes * 4);
+  __device__ float value(std::int64_t row, int i) const {
+    return q4_0_value(data + (row * 2 + 1) * kKeyBytes + i / 32 * kQ4_0BlockBytes, i % 32);
+  }
+};
+
 constexpr int kSelectThreads = 256;
 // Score warps per CUDA block, and the most CUDA blocks per token: about three per SM of an RTX
 // 3090.
@@ -92,12 +175,13 @@ using BlockScan = cub::BlockScan<int, kSelectThreads>;
 // The score of block b of the row, by warp: as lightning_indexer_kernel_vec computes it, lane l
 // multiplies and adds values 4l to 4l + 3 of each head in order, the lanes' sums meet in an xor
 // butterfly, and each head's rectified sum is added times the weight, head by head.
-__device__ inline float block_score(const float* q, int heads, const __half* pooled, float weight,
-                                    int lane) {
-  const float k0 = __half2float(pooled[4 * lane]);
-  const float k1 = __half2float(pooled[4 * lane + 1]);
-  const float k2 = __half2float(pooled[4 * lane + 2]);
-  const float k3 = __half2float(pooled[4 * lane + 3]);
+template <typename Keys>
+__device__ inline float block_score(const float* q, int heads, Keys keys, std::int64_t row,
+                                    float weight, int lane) {
+  const float k0 = keys.value(row, 4 * lane);
+  const float k1 = keys.value(row, 4 * lane + 1);
+  const float k2 = keys.value(row, 4 * lane + 2);
+  const float k3 = keys.value(row, 4 * lane + 3);
   float score = 0.0f;
   for (int h = 0; h < heads; ++h) {
     const float* qh = q + h * kLanes * 4 + 4 * lane;
@@ -139,24 +223,48 @@ template <int Offset> __device__ inline void butterfly_level(float (&part)[kLane
   }
 }
 
-// The pooled key of block b of a slot, as half2 pairs.
-__device__ inline void load_pooled_key(__half2 (&key)[kKeyPairs], const __half* cache,
-                                       std::int64_t slot, std::int64_t capacity, int ratio, int b) {
-  const auto* src = reinterpret_cast<const uint4*>(
-      cache + ((slot * capacity + static_cast<std::int64_t>(b) * ratio + ratio - 1) * 2 + 1) *
-                  (kKeyPairs * 2));
+// A pooled key in a thread's registers, as the format holds it: load(keys, row) reads it and
+// at(i) gives value i.
+struct F16Key {
+  __half2 pairs[kKeyPairs];
+  __device__ void load(F16Keys keys, std::int64_t row) {
+    const auto* src = reinterpret_cast<const uint4*>(keys.data + (row * 2 + 1) * (kKeyPairs * 2));
 #pragma unroll
-  for (int i = 0; i < kKeyPairs / 4; ++i) {
-    const uint4 v = src[i];
-    key[4 * i] = *reinterpret_cast<const __half2*>(&v.x);
-    key[4 * i + 1] = *reinterpret_cast<const __half2*>(&v.y);
-    key[4 * i + 2] = *reinterpret_cast<const __half2*>(&v.z);
-    key[4 * i + 3] = *reinterpret_cast<const __half2*>(&v.w);
+    for (int i = 0; i < kKeyPairs / 4; ++i) {
+      const uint4 v = src[i];
+      pairs[4 * i] = *reinterpret_cast<const __half2*>(&v.x);
+      pairs[4 * i + 1] = *reinterpret_cast<const __half2*>(&v.y);
+      pairs[4 * i + 2] = *reinterpret_cast<const __half2*>(&v.z);
+      pairs[4 * i + 3] = *reinterpret_cast<const __half2*>(&v.w);
+    }
   }
-}
+  __device__ float at(int i) const {
+    return i % 2 == 0 ? __low2float(pairs[i / 2]) : __high2float(pairs[i / 2]);
+  }
+};
 
+struct Q4Key {
+  float values[kKeyPairs * 2];
+  __device__ void load(Q4Keys keys, std::int64_t row) {
+#pragma unroll
+    for (int i = 0; i < kKeyPairs * 2; ++i) {
+      values[i] = keys.value(row, i);
+    }
+  }
+  __device__ float at(int i) const { return values[i]; }
+};
+
+template <typename Keys> struct KeyOf;
+template <> struct KeyOf<F16Keys> {
+  using type = F16Key;
+};
+template <> struct KeyOf<Q4Keys> {
+  using type = Q4Key;
+};
+
+template <typename Keys>
 __global__ void __launch_bounds__(kRunKeys)
-    qsa_score_rows_kernel(const float* q, const __half* cache, const std::int32_t* slots,
+    qsa_score_rows_kernel(const float* q, Keys cache, const std::int32_t* slots,
                           const std::int32_t* positions, std::int64_t n, std::int64_t slot_count,
                           std::int64_t capacity, int heads, int ratio, int budget, float weight,
                           float* workspace) {
@@ -167,7 +275,7 @@ __global__ void __launch_bounds__(kRunKeys)
   const int dim = kLanes * 4;
 
   // This thread's key, of slot key_slot; a row of another slot loads its own in its place.
-  __half2 key[kKeyPairs];
+  typename KeyOf<Keys>::type key;
   std::int32_t key_slot = -1;
   const int rows_per_load = kRunQueryFloats / (heads * dim);
   for (std::int64_t chunk = first; chunk < last; chunk += rows_per_load) {
@@ -188,7 +296,8 @@ __global__ void __launch_bounds__(kRunKeys)
         continue;
       }
       if (slot != key_slot) {
-        load_pooled_key(key, cache, slot, capacity, ratio, b);
+        key.load(cache, static_cast<std::int64_t>(slot) * capacity +
+                            static_cast<std::int64_t>(b) * ratio + ratio - 1);
         key_slot = slot;
       }
       const float* qt = queries + (t - chunk) * heads * dim;
@@ -200,10 +309,10 @@ __global__ void __launch_bounds__(kRunKeys)
         for (int l = 0; l < kLanes; ++l) {
           const float4 qv = *reinterpret_cast<const float4*>(qh + 4 * l);
           float acc = 0.0f;
-          acc = __fmaf_rn(qv.x, __low2float(key[2 * l]), acc);
-          acc = __fmaf_rn(qv.y, __high2float(key[2 * l]), acc);
-          acc = __fmaf_rn(qv.z, __low2float(key[2 * l + 1]), acc);
-          acc = __fmaf_rn(qv.w, __high2float(key[2 * l + 1]), acc);
+          acc = __fmaf_rn(qv.x, key.at(4 * l), acc);
+          acc = __fmaf_rn(qv.y, key.at(4 * l + 1), acc);
+          acc = __fmaf_rn(qv.z, key.at(4 * l + 2), acc);
+          acc = __fmaf_rn(qv.w, key.at(4 * l + 3), acc);
           part[l] = acc;
         }
         butterfly_level<16>(part);
@@ -222,7 +331,8 @@ __global__ void __launch_bounds__(kRunKeys)
 // The scores of the complete blocks of each row that has more than `budget` of them, one warp per
 // block, into the row's part of the workspace. The grid's y is the token; its x strides over the
 // blocks, so a decode step's one token still spreads over the whole device.
-__global__ void qsa_score_kernel(const float* q, const __half* cache, const std::int32_t* slots,
+template <typename Keys>
+__global__ void qsa_score_kernel(const float* q, Keys cache, const std::int32_t* slots,
                                  const std::int32_t* positions, std::int64_t slot_count,
                                  std::int64_t capacity, int heads, int ratio, int budget,
                                  float weight, float* workspace) {
@@ -240,10 +350,11 @@ __global__ void qsa_score_kernel(const float* q, const __half* cache, const std:
   const int lane = threadIdx.x % kLanes;
   const int warps = blockDim.x / kLanes;
   const float* qt = q + t * heads * kLanes * 4;
-  const int dim = kLanes * 4;
   for (int b = blockIdx.x * warps + threadIdx.x / kLanes; b < blocks; b += gridDim.x * warps) {
-    const float score = block_score(
-        qt, heads, cache + ((slot * capacity + b * ratio + ratio - 1) * 2 + 1) * dim, weight, lane);
+    const float score = block_score(qt, heads, cache,
+                                    static_cast<std::int64_t>(slot) * capacity +
+                                        static_cast<std::int64_t>(b) * ratio + ratio - 1,
+                                    weight, lane);
     if (lane == 0) {
       scores[b] = score;
     }
@@ -363,13 +474,31 @@ Status qsa_write_keys(CudaBackend& backend, const TensorView& cache, const Tenso
     return Status::ok();
   }
   COOKILLM_RETURN_IF_ERROR(check_grid_x(n));
+  const float theta_scale = powf(base, -2.0f / static_cast<float>(rotary_dim));
+  if (cache.dtype() == DType::kU8) {
+    auto* bytes = static_cast<std::uint8_t*>(cache.data());
+    const auto* slot_ids = static_cast<const std::int32_t*>(slots.data());
+    const auto* pos = static_cast<const std::int32_t*>(positions.data());
+    qsa_write_raw_q4_kernel<<<static_cast<unsigned>(n), static_cast<unsigned>(dim), 0,
+                              backend.stream()>>>(bytes, static_cast<const float*>(keys.data()),
+                                                  keys.strides()[0], slot_ids, pos,
+                                                  cache.shape()[0], cache.shape()[1], dim);
+    COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
+    qsa_pool_q4_kernel<<<static_cast<unsigned>(n), static_cast<unsigned>(dim),
+                         static_cast<std::size_t>(dim) * sizeof(float), backend.stream()>>>(
+        bytes, slot_ids, pos, cache.shape()[0], cache.shape()[1], dim,
+        static_cast<const float*>(norm.data()), eps, ratio, static_cast<int>(rotary_dim / 2),
+        theta_scale);
+    COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
+    return Status::ok();
+  }
   qsa_write_keys_kernel<<<static_cast<unsigned>(n), rms_norm_threads(dim),
                           static_cast<std::size_t>(dim) * sizeof(float), backend.stream()>>>(
       static_cast<__half*>(cache.data()), static_cast<const float*>(keys.data()), keys.strides()[0],
       static_cast<const std::int32_t*>(slots.data()),
       static_cast<const std::int32_t*>(positions.data()), cache.shape()[0], cache.shape()[1], dim,
       static_cast<const float*>(norm.data()), eps, ratio, static_cast<int>(rotary_dim / 2),
-      powf(base, -2.0f / static_cast<float>(rotary_dim)));
+      theta_scale);
   COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
   return Status::ok();
 }
@@ -395,24 +524,28 @@ Status qsa_select(CudaBackend& backend, const TensorView& selected, const Tensor
   const int heads = static_cast<int>(q.shape()[1]);
   const bool by_groups =
       n >= kRunMinRows && heads > 0 && kRunQueryFloats % (heads * kLanes * 4) == 0;
-  if (capacity / ratio > budget && by_groups) {
-    const dim3 grid(static_cast<unsigned>((capacity / ratio + kRunKeys - 1) / kRunKeys),
-                    static_cast<unsigned>((n + kRunRows - 1) / kRunRows));
-    qsa_score_rows_kernel<<<grid, kRunKeys, 0, backend.stream()>>>(
-        static_cast<const float*>(q.data()), static_cast<const __half*>(cache.data()),
-        static_cast<const std::int32_t*>(slots.data()),
-        static_cast<const std::int32_t*>(positions.data()), n, cache.shape()[0], capacity, heads,
-        ratio, budget, weight, static_cast<float*>(workspace.data()));
-    COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
-  } else if (capacity / ratio > budget && score_blocks > 0) {
-    const dim3 grid(static_cast<unsigned>(score_blocks), static_cast<unsigned>(n));
-    qsa_score_kernel<<<grid, kScoreWarps * kLanes, 0, backend.stream()>>>(
-        static_cast<const float*>(q.data()), static_cast<const __half*>(cache.data()),
-        static_cast<const std::int32_t*>(slots.data()),
-        static_cast<const std::int32_t*>(positions.data()), cache.shape()[0], capacity, heads,
-        ratio, budget, weight, static_cast<float*>(workspace.data()));
-    COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
-  }
+  const auto score = [&](auto keys) -> Status {
+    if (capacity / ratio > budget && by_groups) {
+      const dim3 grid(static_cast<unsigned>((capacity / ratio + kRunKeys - 1) / kRunKeys),
+                      static_cast<unsigned>((n + kRunRows - 1) / kRunRows));
+      qsa_score_rows_kernel<<<grid, kRunKeys, 0, backend.stream()>>>(
+          static_cast<const float*>(q.data()), keys, static_cast<const std::int32_t*>(slots.data()),
+          static_cast<const std::int32_t*>(positions.data()), n, cache.shape()[0], capacity, heads,
+          ratio, budget, weight, static_cast<float*>(workspace.data()));
+      COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
+    } else if (capacity / ratio > budget && score_blocks > 0) {
+      const dim3 grid(static_cast<unsigned>(score_blocks), static_cast<unsigned>(n));
+      qsa_score_kernel<<<grid, kScoreWarps * kLanes, 0, backend.stream()>>>(
+          static_cast<const float*>(q.data()), keys, static_cast<const std::int32_t*>(slots.data()),
+          static_cast<const std::int32_t*>(positions.data()), cache.shape()[0], capacity, heads,
+          ratio, budget, weight, static_cast<float*>(workspace.data()));
+      COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
+    }
+    return Status::ok();
+  };
+  COOKILLM_RETURN_IF_ERROR(cache.dtype() == DType::kU8
+                               ? score(Q4Keys{static_cast<const std::uint8_t*>(cache.data())})
+                               : score(F16Keys{static_cast<const __half*>(cache.data())}));
   qsa_select_kernel<<<static_cast<unsigned>(n), kSelectThreads, 0, backend.stream()>>>(
       static_cast<std::int32_t*>(selected.data()), static_cast<std::int32_t*>(counts.data()),
       static_cast<const std::int32_t*>(slots.data()),

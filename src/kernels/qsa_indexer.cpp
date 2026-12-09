@@ -3,6 +3,7 @@
 #include "cookillm/config.hpp"
 #include "kernels/checks.hpp"
 #include "kernels/host/qsa_indexer.hpp"
+#include "kernels/q4_0.hpp"
 
 #if COOKILLM_WITH_CUDA
 #include "core/cuda_backend.hpp"
@@ -23,10 +24,15 @@ using kernel_checks::unsupported;
 namespace {
 
 Status check_cache(const Backend& backend, const TensorView& cache, const char* kernel) {
-  COOKILLM_RETURN_IF_ERROR(check_tensor(backend, cache, kernel, "cache", DType::kF16, 4));
+  const DType dtype = cache.dtype() == DType::kU8 ? DType::kU8 : DType::kF16;
+  COOKILLM_RETURN_IF_ERROR(check_tensor(backend, cache, kernel, "cache", dtype, 4));
   if (cache.shape()[2] != 2) {
     return invalid(kernel, "cache " + cache.shape().to_string() +
                                " must hold a raw and a pooled key per position");
+  }
+  if (dtype == DType::kU8 && cache.shape()[3] % kQ4_0BlockBytes != 0) {
+    return invalid(kernel, "a q4_0 cache key of " + std::to_string(cache.shape()[3]) +
+                               " bytes is not whole blocks");
   }
   return Status::ok();
 }
@@ -48,12 +54,16 @@ Status check_ratio(int ratio, const char* kernel) {
 
 } // namespace
 
+std::int64_t qsa_key_size(const TensorView& cache) {
+  return cache.dtype() == DType::kU8 ? q4_0_values(cache.shape()[3]) : cache.shape()[3];
+}
+
 Status qsa_write_keys(Backend& backend, const TensorView& cache, const TensorView& keys,
                       const TensorView& slots, const TensorView& positions, const TensorView& norm,
                       float eps, int ratio, std::int64_t rotary_dim, float base) {
   constexpr const char* kName = "qsa_write_keys";
   COOKILLM_RETURN_IF_ERROR(check_cache(backend, cache, kName));
-  const std::int64_t dim = cache.shape()[3];
+  const std::int64_t dim = qsa_key_size(cache);
   COOKILLM_RETURN_IF_ERROR(check_strided_rows(backend, keys, kName, "keys", DType::kF32, 2));
   const std::int64_t n = keys.shape()[0];
   COOKILLM_RETURN_IF_ERROR(check_shape(keys, Dims({n, dim}), kName, "keys"));
@@ -104,7 +114,7 @@ Status qsa_select(Backend& backend, const TensorView& selected, const TensorView
   COOKILLM_RETURN_IF_ERROR(check_cache(backend, cache, kName));
   COOKILLM_RETURN_IF_ERROR(check_tensor(backend, q, kName, "q", DType::kF32, 3));
   const std::int64_t n = q.shape()[0];
-  if (q.shape()[2] != kQsaIndexerDim || cache.shape()[3] != kQsaIndexerDim) {
+  if (q.shape()[2] != kQsaIndexerDim || qsa_key_size(cache) != kQsaIndexerDim) {
     return invalid(kName, "q " + q.shape().to_string() + " and cache " + cache.shape().to_string() +
                               " must hold keys of " + std::to_string(kQsaIndexerDim));
   }

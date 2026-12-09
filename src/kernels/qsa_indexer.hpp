@@ -14,6 +14,10 @@
 // complete block, the block's pooled key:
 //
 //   cache  F16 [slots, capacity, 2, dim]       [..][0] raw key, [..][1] pooled key
+//          or U8 [slots, capacity, 2, q4_0_bytes(dim)], each key in q4_0 blocks (kernels/q4_0.hpp)
+//
+// The q4_0 cache is llama.cpp's indexer cache with -ctk q4_0: the keys are rounded as they are
+// stored, with no rotation, and a block is pooled from its members as the cache holds them.
 
 #include "core/backend.hpp"
 #include "core/status.hpp"
@@ -27,12 +31,16 @@ namespace cookillm {
 // values of a head.
 inline constexpr std::int64_t kQsaIndexerDim = 128;
 
+// The size of a key the indexer cache holds.
+std::int64_t qsa_key_size(const TensorView& cache);
+
 // Writes each token's raw key (F32 [n, dim], whose rows may be spaced apart, as some columns of a
-// wider projection) at its slot and position, rounded to f16. A token
+// wider projection) at its slot and position, rounded to the cache's format. A token
 // whose position p completes a block ((p + 1) % ratio == 0) also pools the block's raw keys as
 // llama.cpp does: ((k0 + k1) + k2) + ... in position order, times 1 / ratio, then rms_norm_f32
 // with `norm` (F32 [1, dim]) and eps, then rope_neox_f32 over rotary_dim values with `base` at the
-// block's first position, and stores the result, rounded to f16, as the block's pooled key.
+// block's first position, and stores the result, rounded to the cache's format, as the block's
+// pooled key. The members are read as the cache holds them.
 //
 // The block's earlier positions hold their raw keys from earlier calls, or are rows of this call:
 // rows that share a slot are adjacent, in order of consecutive positions.
