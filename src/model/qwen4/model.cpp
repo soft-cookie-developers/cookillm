@@ -5,6 +5,7 @@
 #include "kernels/embedding.hpp"
 #include "kernels/ggml_matvec.hpp"
 #include "kernels/hyper_connection.hpp"
+#include "kernels/row_gather.hpp"
 #include "model/qwen4/state.hpp"
 
 #include <algorithm>
@@ -272,6 +273,9 @@ Result<HostStep> prepare_step(std::span<const StepRow> rows, const Model& model,
     host.tokens.push_back(row.token);
     host.slots.push_back(row.slot);
     host.positions.push_back(row.position);
+    if (row.logits) {
+      host.outputs.push_back(static_cast<std::int32_t>(i));
+    }
     if (model.ngram) {
       const std::vector<std::int32_t> table_rows = ngram_rows(row.token, row.history, config.ngram);
       const std::vector<float> e = ngram_embedding(table_rows, *model.ngram, config.ngram);
@@ -284,7 +288,7 @@ Result<HostStep> prepare_step(std::span<const StepRow> rows, const Model& model,
 
 std::size_t step_input_bytes(const Config& config, std::int64_t n) {
   const auto rows = static_cast<std::size_t>(n);
-  std::size_t total = 3 * aligned(rows * sizeof(std::int32_t));
+  std::size_t total = 4 * aligned(rows * sizeof(std::int32_t));
   if (config.ngram.layer >= 0) {
     total += aligned(rows * static_cast<std::size_t>(config.ngram.width()) * sizeof(float));
   }
@@ -297,6 +301,7 @@ Result<StepInputs> allocate_step_inputs(Backend& backend, DeviceArena& arena, co
   COOKILLM_ASSIGN_OR_RETURN(inputs.tokens, allocate(backend, arena, DType::kI32, Dims({n})));
   COOKILLM_ASSIGN_OR_RETURN(inputs.slots, allocate(backend, arena, DType::kI32, Dims({n})));
   COOKILLM_ASSIGN_OR_RETURN(inputs.positions, allocate(backend, arena, DType::kI32, Dims({n})));
+  COOKILLM_ASSIGN_OR_RETURN(inputs.outputs, allocate(backend, arena, DType::kI32, Dims({n})));
   if (config.ngram.layer >= 0) {
     COOKILLM_ASSIGN_OR_RETURN(
         inputs.ngram, allocate(backend, arena, DType::kF32, Dims({n, config.ngram.width()})));
@@ -307,6 +312,7 @@ Result<StepInputs> allocate_step_inputs(Backend& backend, DeviceArena& arena, co
 Status upload_step(Backend& backend, const HostStep& host, const StepInputs& inputs) {
   const std::size_t n = host.tokens.size();
   if (inputs.tokens.rank() != 1 || static_cast<std::size_t>(inputs.tokens.shape()[0]) < n ||
+      static_cast<std::size_t>(inputs.outputs.numel()) < host.outputs.size() ||
       (!host.ngram.empty() && static_cast<std::size_t>(inputs.ngram.numel()) < host.ngram.size())) {
     return invalid("the step inputs hold fewer rows than the step");
   }
@@ -315,6 +321,8 @@ Status upload_step(Backend& backend, const HostStep& host, const StepInputs& inp
   COOKILLM_RETURN_IF_ERROR(backend.copy_to_device(inputs.slots.data(), host.slots.data(), bytes));
   COOKILLM_RETURN_IF_ERROR(
       backend.copy_to_device(inputs.positions.data(), host.positions.data(), bytes));
+  COOKILLM_RETURN_IF_ERROR(backend.copy_to_device(inputs.outputs.data(), host.outputs.data(),
+                                                  host.outputs.size() * sizeof(std::int32_t)));
   if (!host.ngram.empty()) {
     COOKILLM_RETURN_IF_ERROR(backend.copy_to_device(inputs.ngram.data(), host.ngram.data(),
                                                     host.ngram.size() * sizeof(float)));
@@ -326,13 +334,15 @@ Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& lo
                     const StepInputs& inputs, std::span<const Run> long_runs, const Model& model,
                     const Cache& cache) {
   const Config& config = model.config;
-  const std::int64_t n = logits.rank() == 2 ? logits.shape()[0] : 0;
-  if (logits.dtype() != DType::kF32 || logits.shape() != Dims({n, model.vocab()}) || n == 0 ||
-      inputs.tokens.shape() != Dims({n}) || inputs.slots.shape() != Dims({n}) ||
+  const std::int64_t n = inputs.tokens.rank() == 1 ? inputs.tokens.shape()[0] : 0;
+  const std::int64_t k = inputs.outputs.rank() == 1 ? inputs.outputs.shape()[0] : -1;
+  if (n == 0 || k < 0 || k > n || logits.dtype() != DType::kF32 ||
+      logits.shape() != Dims({k, model.vocab()}) || inputs.slots.shape() != Dims({n}) ||
       inputs.positions.shape() != Dims({n}) ||
       (model.ngram && inputs.ngram.shape() != Dims({n, config.ngram.width()}))) {
-    return invalid("logits must be F32 [n, " + std::to_string(model.vocab()) +
-                   "] for the n rows of the step inputs");
+    return invalid(
+        "the step inputs must hold n rows and k <= n output rows, and logits be F32 [k, " +
+        std::to_string(model.vocab()) + "]");
   }
   std::int64_t next_row = 0;
   for (const Run& run : long_runs) {
@@ -371,11 +381,9 @@ Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& lo
     NormedStreams normed;
     COOKILLM_ASSIGN_OR_RETURN(normed, allocate_normed(backend, scratch, n, config));
     bool streams_normed = false;
+    // The head reads only the output rows: they are taken from the streams after the last block.
     const auto next_mixer = [&](int il) -> const Mixer* {
-      if (il + 1 == config.layers) {
-        return &model.head_mixer;
-      }
-      if (model.ngram && il + 1 == config.ngram.layer) {
+      if (il + 1 == config.layers || (model.ngram && il + 1 == config.ngram.layer)) {
         return nullptr;
       }
       return &model.layers[static_cast<std::size_t>(il + 1)].attn_mixer;
@@ -421,16 +429,35 @@ Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& lo
       COOKILLM_RETURN_IF_ERROR(scratch.release_to(layer_start));
     }
 
-    if (!streams_normed) {
-      COOKILLM_RETURN_IF_ERROR(norm_streams(backend, normed, streams, model.head_mixer, config));
+    if (k == 0) {
+      return Status::ok();
     }
+    TensorView picked;
+    COOKILLM_ASSIGN_OR_RETURN(
+        picked, allocate(backend, scratch, DType::kF32, Dims({k, config.hc, config.hidden})));
+    const std::int64_t hc_width = static_cast<std::int64_t>(config.hc) * config.hidden;
+    TensorView streams_flat;
+    COOKILLM_ASSIGN_OR_RETURN(
+        streams_flat,
+        TensorView::contiguous(streams.data(), DType::kF32, Dims({n, hc_width}), backend.device()));
+    TensorView picked_flat;
+    COOKILLM_ASSIGN_OR_RETURN(
+        picked_flat,
+        TensorView::contiguous(picked.data(), DType::kF32, Dims({k, hc_width}), backend.device()));
+    COOKILLM_RETURN_IF_ERROR(gather_rows_f32(backend, picked_flat, streams_flat, inputs.outputs));
+    NormedStreams head;
+    COOKILLM_ASSIGN_OR_RETURN(head, allocate_normed(backend, scratch, k, config));
+    COOKILLM_RETURN_IF_ERROR(norm_streams(backend, head, picked, model.head_mixer, config));
+    TensorView mixed;
+    COOKILLM_ASSIGN_OR_RETURN(mixed,
+                              allocate(backend, scratch, DType::kF32, Dims({k, config.hidden})));
     TensorView q8;
     if (model.output.quantized()) {
-      COOKILLM_ASSIGN_OR_RETURN(q8, allocate_q8(backend, scratch, n, config.hidden));
+      COOKILLM_ASSIGN_OR_RETURN(q8, allocate_q8(backend, scratch, k, config.hidden));
     }
     COOKILLM_RETURN_IF_ERROR(
-        mix(backend, scratch, x, q8, TensorView(), normed, model.head_mixer, config));
-    return linear(backend, scratch, logits, x, model.output, q8);
+        mix(backend, scratch, mixed, q8, TensorView(), head, model.head_mixer, config));
+    return linear(backend, scratch, logits, mixed, model.output, q8);
   }();
   // Work on the backend runs in order: the next user of this memory runs after this step.
   COOKILLM_RETURN_IF_ERROR(scratch.release_to(before));
@@ -449,6 +476,11 @@ Status decode(Backend& backend, DeviceArena& scratch, const TensorView& logits,
     StepInputs inputs;
     COOKILLM_ASSIGN_OR_RETURN(inputs, allocate_step_inputs(backend, scratch, model.config,
                                                            static_cast<std::int64_t>(rows.size())));
+    COOKILLM_ASSIGN_OR_RETURN(
+        inputs.outputs,
+        TensorView::contiguous(inputs.outputs.data(), DType::kI32,
+                               Dims({static_cast<std::int64_t>(host.outputs.size())}),
+                               backend.device()));
     COOKILLM_RETURN_IF_ERROR(upload_step(backend, host, inputs));
     return enqueue_step(backend, scratch, logits, inputs, host.long_runs, model, cache);
   }();

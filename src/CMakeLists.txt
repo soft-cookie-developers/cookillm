@@ -77,6 +77,7 @@ add_library(cookillm_kernels STATIC
   kernels/attention_prefill_ggml.cpp
   kernels/attention_prefill_f16kv.cpp
   kernels/ngram_embedding.cpp
+  kernels/row_gather.cpp
   kernels/host/dequant_int4.cpp
   kernels/host/ggml_dequant.cpp
   kernels/host/ggml_matvec.cpp
@@ -100,7 +101,8 @@ add_library(cookillm_kernels STATIC
   kernels/host/qsa_indexer.cpp
   kernels/host/gated_delta_f32.cpp
   kernels/host/attention_f16kv.cpp
-  kernels/host/ngram_embedding.cpp)
+  kernels/host/ngram_embedding.cpp
+  kernels/host/row_gather.cpp)
 target_link_libraries(cookillm_kernels PUBLIC cookillm_core PRIVATE cookillm_ggml cookillm_warnings)
 if(COOKILLM_ENABLE_CUDA)
   target_sources(cookillm_kernels PRIVATE
@@ -132,6 +134,7 @@ if(COOKILLM_ENABLE_CUDA)
     kernels/cuda/attention_prefill_ggml.cu
     kernels/cuda/attention_prefill_f16kv.cu
     kernels/cuda/ngram_embedding.cu
+    kernels/cuda/row_gather.cu
     kernels/cuda/marlin/marlin_gemm.cu
     kernels/cuda/marlin/marlin_repack.cu
     kernels/cuda/marlin/marlin_kernels_m1.cu

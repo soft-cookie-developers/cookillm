@@ -1,7 +1,8 @@
 #pragma once
 
-// Generation from a prompt over any session with add_sequence(), remove_sequence() and step(): the
-// prompt is fed as one decode step per token, then tokens are sampled one step at a time.
+// Generation from a prompt over any session with add_sequence(), remove_sequence(), and step() with
+// and without the rows whose logits to return: the prompt is fed in runs of the session's
+// max_step_tokens(), then tokens are sampled one step at a time.
 
 #include "core/status.hpp"
 #include "runtime/sampler.hpp"
@@ -57,17 +58,17 @@ Result<Generation> generate_in(Session& session, std::span<const std::int32_t> p
     auto start = std::chrono::steady_clock::now();
     std::vector<float> logits;
     const auto run = static_cast<std::size_t>(session.max_step_tokens());
-    std::size_t last_run = 0;
     for (std::size_t at = 0; at < prompt.size(); at += run) {
       const std::span<const std::int32_t> ids =
           prompt.subspan(at, std::min(run, prompt.size() - at));
       const std::vector<int> run_seqs(ids.size(), seq);
-      COOKILLM_ASSIGN_OR_RETURN(logits, session.step(run_seqs, ids));
-      last_run = ids.size();
+      // Only the prompt's last token has logits wanted: the first sampled token follows it.
+      std::vector<int> outputs;
+      if (at + ids.size() == prompt.size()) {
+        outputs.push_back(static_cast<int>(ids.size()) - 1);
+      }
+      COOKILLM_ASSIGN_OR_RETURN(logits, session.step(run_seqs, ids, outputs));
     }
-    // The logits of the prompt's last token, which the first sampled token follows.
-    const std::size_t vocab = logits.size() / last_run;
-    logits.erase(logits.begin(), logits.end() - static_cast<std::ptrdiff_t>(vocab));
     generation.prompt_seconds = seconds_since(start);
     start = std::chrono::steady_clock::now();
     while (static_cast<int>(generation.tokens.size()) < options.max_new_tokens) {
