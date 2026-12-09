@@ -93,6 +93,36 @@ TEST(Sampler, TopKKeepsTheMostProbableThenTopPCutsWhatIsLeft) {
             "sampler: top_k must be zero or positive");
 }
 
+TEST(Sampler, PenalizesTheTokensItChose) {
+  SamplingParams params;
+  params.frequency_penalty = 0.5f;
+  Sampler frequency = Sampler::create(params).value();
+  // Token 0 leads by 1.2, less 0.5 per time chosen: 1.2, 0.7, 0.2 beat token 1's 0, then -0.3
+  // loses to it; after one choice token 1 is at -0.5, below token 0's -0.3, and so on.
+  const std::vector<float> logits = {1.2f, 0.0f, -5.0f};
+  std::vector<std::int32_t> chosen;
+  for (int i = 0; i < 6; ++i) {
+    chosen.push_back(frequency.sample(logits).value());
+  }
+  EXPECT_EQ(chosen, (std::vector<std::int32_t>{0, 0, 0, 1, 0, 1}));
+
+  params.frequency_penalty = 0.0f;
+  params.presence_penalty = 1.0f;
+  Sampler presence = Sampler::create(params).value();
+  // Presence charges once however often a token comes: token 0 drops to 0.2 and token 1, once
+  // chosen, to -0.5, so token 0 wins from then on.
+  const std::vector<float> close = {1.2f, 0.5f};
+  chosen.clear();
+  for (int i = 0; i < 4; ++i) {
+    chosen.push_back(presence.sample(close).value());
+  }
+  EXPECT_EQ(chosen, (std::vector<std::int32_t>{0, 1, 0, 0}));
+
+  params.presence_penalty = 2.5f;
+  EXPECT_EQ(Sampler::create(params).status().message(),
+            "sampler: presence_penalty must be in [-2, 2]");
+}
+
 TEST(Sampler, DrawsInProportionAfterTemperature) {
   // At temperature 2 the probabilities of {0.6, 0.3, 0.1} become proportional to their square
   // roots.

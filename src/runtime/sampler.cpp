@@ -24,6 +24,12 @@ Result<Sampler> Sampler::create(const SamplingParams& params) {
   if (params.top_k < 0) {
     return invalid("top_k must be zero or positive");
   }
+  if (!(params.frequency_penalty >= -2.0f && params.frequency_penalty <= 2.0f)) {
+    return invalid("frequency_penalty must be in [-2, 2]");
+  }
+  if (!(params.presence_penalty >= -2.0f && params.presence_penalty <= 2.0f)) {
+    return invalid("presence_penalty must be in [-2, 2]");
+  }
   return Sampler(params);
 }
 
@@ -34,6 +40,22 @@ Result<std::int32_t> Sampler::sample(std::span<const float> logits) {
   if (std::any_of(logits.begin(), logits.end(), [](float v) { return std::isnan(v); })) {
     return invalid("the logits hold a NaN");
   }
+  if (!penalized()) {
+    return choose(logits);
+  }
+  penalized_.assign(logits.begin(), logits.end());
+  for (const auto& [token, count] : chosen_) {
+    float& logit = penalized_[static_cast<std::size_t>(token)];
+    logit -= params_.frequency_penalty * static_cast<float>(count);
+    logit -= params_.presence_penalty;
+  }
+  std::int32_t token = 0;
+  COOKILLM_ASSIGN_OR_RETURN(token, choose(penalized_));
+  ++chosen_[token];
+  return token;
+}
+
+Result<std::int32_t> Sampler::choose(std::span<const float> logits) {
   if (greedy()) {
     return static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) -
                                      logits.begin());

@@ -55,8 +55,6 @@ Result<ChatRequest> parse_chat_request(const ordered_json& body, const SamplingD
   }
   COOKILLM_RETURN_IF_ERROR(unsupported_unless(body, "n", 1.0));
   COOKILLM_RETURN_IF_ERROR(unsupported_unless(body, "min_p", 0.0));
-  COOKILLM_RETURN_IF_ERROR(unsupported_unless(body, "presence_penalty", 0.0));
-  COOKILLM_RETURN_IF_ERROR(unsupported_unless(body, "frequency_penalty", 0.0));
   COOKILLM_RETURN_IF_ERROR(unsupported_unless(body, "repetition_penalty", 1.0));
 
   Result<double> value = number(body, "temperature", defaults.temperature);
@@ -69,6 +67,12 @@ Result<ChatRequest> parse_chat_request(const ordered_json& body, const SamplingD
   COOKILLM_RETURN_IF_ERROR(value.status());
   // llama-server and vLLM both read a negative top_k as no limit.
   request.sampling.top_k = value.value() < 0 ? 0 : static_cast<int>(value.value());
+  value = number(body, "presence_penalty", 0.0);
+  COOKILLM_RETURN_IF_ERROR(value.status());
+  request.sampling.presence_penalty = static_cast<float>(value.value());
+  value = number(body, "frequency_penalty", 0.0);
+  COOKILLM_RETURN_IF_ERROR(value.status());
+  request.sampling.frequency_penalty = static_cast<float>(value.value());
   value = number(body, "seed", -1.0);
   COOKILLM_RETURN_IF_ERROR(value.status());
   request.sampling.seed = value.value() < 0 ? seed : static_cast<std::uint64_t>(value.value());

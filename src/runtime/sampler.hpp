@@ -1,13 +1,14 @@
 #pragma once
 
 // Choosing the next token from one row of logits, on the host, with vLLM's sampling semantics for
-// temperature, top-k and top-p.
+// the frequency and presence penalties, temperature, top-k and top-p.
 
 #include "core/status.hpp"
 
 #include <cstdint>
 #include <random>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace cookillm {
@@ -20,16 +21,24 @@ struct SamplingParams {
   std::uint64_t seed = 0;
   // The most probable tokens kept, ties with the last included; 0 keeps every token.
   int top_k = 0;
+  // Each in [-2, 2]: subtracted from a token's logit once per time the sampler has chosen it
+  // (frequency), and once if it has chosen it at all (presence). Only the tokens this sampler
+  // chose count, not the prompt's, as in vLLM and OpenAI's API.
+  float frequency_penalty = 0.0f;
+  float presence_penalty = 0.0f;
 };
 
 class Sampler {
 public:
-  // kInvalidArgument for a negative temperature or top_k, or a top_p outside (0, 1].
+  // kInvalidArgument for a negative temperature or top_k, a top_p outside (0, 1], or a penalty
+  // outside [-2, 2].
   static Result<Sampler> create(const SamplingParams& params);
 
   bool greedy() const { return params_.temperature < kGreedyBelow; }
 
-  // The next token for `logits` (float32 [vocab]):
+  // The next token for `logits` (float32 [vocab]), which the sampler then counts as chosen. First
+  // the penalties, as vLLM applies them: logit - frequency * count, then - presence where the
+  // count is not zero. Then:
   //   greedy  the first index of the largest logit
   //   else    logits / temperature, then vLLM's top-k: every token less probable than the k-th
   //           most probable is dropped; then its top-p over what is left, renormalized: in
@@ -46,8 +55,16 @@ private:
 
   SamplingParams params_;
   std::mt19937_64 generator_;
+  bool penalized() const {
+    return params_.frequency_penalty != 0.0f || params_.presence_penalty != 0.0f;
+  }
+  // `logits` choosing among the tokens, the penalties applied.
+  Result<std::int32_t> choose(std::span<const float> logits);
+
   std::vector<std::int32_t> order_;
   std::vector<double> probs_;
+  std::unordered_map<std::int32_t, int> chosen_; // times each token was chosen, with penalties
+  std::vector<float> penalized_;
 };
 
 } // namespace cookillm
