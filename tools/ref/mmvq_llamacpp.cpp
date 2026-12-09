@@ -2,10 +2,11 @@
 // (MMVQ) run on real rows of the GGUF checkpoint, through the public ggml API of the llama.cpp
 // build named in host.env.
 //
-// For every block type in the checkpoint, takes the first tensor of that type by name (as
-// dequant_gguf.py does) and multiplies its first kRows rows with random float activations through
-// ggml_mul_mat, once for each column count that llama.cpp sends to MMVQ on this GPU. For every
-// type that also has 3D expert tensors, takes the first of those, cuts kExperts experts of
+// For every block type and row length in the checkpoint, takes the first tensor of that type and
+// row length by name and multiplies its first kRows rows with random float activations through
+// ggml_mul_mat, once for each column count that llama.cpp sends to MMVQ on this GPU. The row
+// length matters because MMVQ lays out its threads by the blocks in a row. For every type and row
+// length that also has 3D expert tensors, takes the first of those, cuts kExperts experts of
 // kExpertRows rows each out of it, and multiplies them through ggml_mul_mat_id with kSlots experts
 // per token, for each token count that llama.cpp sends to MMVQ, with the activations shared by the
 // slots (one row per token) and with one activation row per slot.
@@ -15,12 +16,12 @@
 // above them it runs a matrix kernel instead, which is not what this reference is for. The program
 // refuses to run on another device.
 //
-// Writes into <out_dir>, per type:
-//   <TYPE>.json                   tensor names, rows, experts, and the cases below
-//   <TYPE>.plain.n<N>.x.npy       float32 [N, cols]          activations
-//   <TYPE>.plain.n<N>.out.npy     float32 [N, kRows]         llama.cpp's result
-//   <TYPE>.experts.in<I>.t<T>.x.npy    float32 [T, I, cols]
-//   <TYPE>.experts.in<I>.t<T>.out.npy  float32 [T, kSlots, kExpertRows]
+// Writes into <out_dir>, per type and row length, under the stem <TYPE>.c<cols>:
+//   <stem>.json                   tensor names, rows, experts, and the cases below
+//   <stem>.plain.n<N>.x.npy       float32 [N, cols]          activations
+//   <stem>.plain.n<N>.out.npy     float32 [N, kRows]         llama.cpp's result
+//   <stem>.experts.in<I>.t<T>.x.npy    float32 [T, I, cols]
+//   <stem>.experts.in<I>.t<T>.out.npy  float32 [T, kSlots, kExpertRows]
 // The expert ids of each case are in the manifest.
 //
 // usage: mmvq_llamacpp <first .gguf file> <out_dir>
@@ -42,6 +43,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -243,9 +245,10 @@ int main(int argc, char** argv) {
     fail("cannot open " + gguf_path);
   }
 
-  // First tensor of each block type by name, and first 3D tensor of each type.
-  std::map<ggml_type, Tensor> first;
-  std::map<ggml_type, Tensor> first_3d;
+  // First tensor of each block type and row length by name, and first 3D tensor of each.
+  using Key = std::pair<ggml_type, int64_t>;
+  std::map<Key, Tensor> first;
+  std::map<Key, Tensor> first_3d;
   std::vector<Tensor> tensors;
   for (int64_t i = 0; i < gguf_get_n_tensors(gguf); ++i) {
     Tensor t;
@@ -265,9 +268,9 @@ int main(int argc, char** argv) {
     if (t.type == GGML_TYPE_F32 || t.type == GGML_TYPE_F16 || t.type == GGML_TYPE_BF16) {
       continue;
     }
-    first.emplace(t.type, t);
+    first.emplace(Key(t.type, t.ne[0]), t);
     if (t.ne[2] > 1) {
-      first_3d.emplace(t.type, t);
+      first_3d.emplace(Key(t.type, t.ne[0]), t);
     }
   }
 
@@ -276,14 +279,17 @@ int main(int argc, char** argv) {
     fail("no CUDA backend");
   }
 
-  for (const auto& [type, t] : first) {
+  for (const auto& [key, t] : first) {
+    const ggml_type type = key.first;
     std::string type_name = ggml_type_name(type);
     std::transform(type_name.begin(), type_name.end(), type_name.begin(),
                    [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
     const int64_t cols = t.ne[0];
+    const std::string file_stem = type_name + ".c" + std::to_string(cols);
     std::ostringstream manifest;
-    manifest << "{\n \"type\": \"" << type_name << "\",\n \"tensor\": \"" << t.name
-             << "\",\n \"cols\": " << cols << ",\n \"rows\": " << kRows;
+    manifest << "{\n \"type\": \"" << type_name << "\",\n \"stem\": \"" << file_stem
+             << "\",\n \"tensor\": \"" << t.name << "\",\n \"cols\": " << cols
+             << ",\n \"rows\": " << kRows;
 
     const std::vector<uint8_t> weights =
         read_bytes(gguf_path, t.file_offset, static_cast<std::size_t>(kRows) * t.row_bytes);
@@ -291,14 +297,14 @@ int main(int argc, char** argv) {
     for (int n = 1; n <= plain_max_cols(type, cols); ++n) {
       const std::vector<float> x = activations(n, cols, 1000u + static_cast<uint32_t>(n));
       const std::vector<float> out = plain_product(backend, t, weights, x, n);
-      const std::string stem = type_name + ".plain.n" + std::to_string(n);
+      const std::string stem = file_stem + ".plain.n" + std::to_string(n);
       write_npy_f32(out_dir / (stem + ".x.npy"), {n, cols}, x);
       write_npy_f32(out_dir / (stem + ".out.npy"), {n, kRows}, out);
       plain_cols.push_back(n);
     }
     manifest << ",\n \"plain_cols\": " << json_list(plain_cols);
 
-    const auto expert_tensor = first_3d.find(type);
+    const auto expert_tensor = first_3d.find(key);
     if (expert_tensor != first_3d.end()) {
       const Tensor& e = expert_tensor->second;
       const int64_t experts[kExperts] = {0, 1, e.ne[2] - 2, e.ne[2] - 1};
@@ -333,7 +339,7 @@ int main(int argc, char** argv) {
           const std::vector<float> out =
               experts_product(backend, e, expert_weights, x, ids, n_in, tokens);
           const std::string stem =
-              type_name + ".experts.in" + std::to_string(n_in) + ".t" + std::to_string(tokens);
+              file_stem + ".experts.in" + std::to_string(n_in) + ".t" + std::to_string(tokens);
           write_npy_f32(out_dir / (stem + ".x.npy"), {tokens, n_in, e.ne[0]}, x);
           write_npy_f32(out_dir / (stem + ".out.npy"), {tokens, kSlots, kExpertRows}, out);
           manifest << (first_case ? "\n" : ",\n") << "   {\"in\": " << n_in
@@ -346,8 +352,8 @@ int main(int argc, char** argv) {
       manifest << "\n  ]\n }";
     }
     manifest << "\n}\n";
-    std::ofstream(out_dir / (type_name + ".json")) << manifest.str();
-    std::printf("%s: %s, %zu plain cases%s\n", type_name.c_str(), t.name.c_str(), plain_cols.size(),
+    std::ofstream(out_dir / (file_stem + ".json")) << manifest.str();
+    std::printf("%s: %s, %zu plain cases%s\n", file_stem.c_str(), t.name.c_str(), plain_cols.size(),
                 expert_tensor != first_3d.end() ? ", experts" : "");
   }
 

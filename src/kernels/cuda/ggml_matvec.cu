@@ -7,10 +7,12 @@
 // its kernels bit for bit.
 //
 // Left out from llama.cpp: fused gates, biases and scales, the sample dimension, programmatic
-// dependent launch, and the parameter tables of other GPUs. Changed: rows past the end of the
-// matrix are neither read nor written. llama.cpp's kernels read whole blocks of rows and, for an
-// expert product of one token, bound the writes by the size of the whole output, which is safe only
-// when the row count is a multiple of the rows per CUDA block, as it is in real models.
+// dependent launch, and the parameter tables of other GPUs. Added: for one activation column and
+// short rows, mul_mat_vec_q_packed computes several rows per CUDA block with the same arithmetic.
+// Changed: rows past the end of the matrix are neither read nor written. llama.cpp's kernels read
+// whole blocks of rows and, for an expert product of one token, bound the writes by the size of the
+// whole output, which is safe only when the row count is a multiple of the rows per CUDA block, as
+// it is in real models.
 
 #include "core/cuda_check.hpp"
 #include "kernels/cuda/ggml/vecdotq.cuh"
@@ -201,6 +203,88 @@ __launch_bounds__(matvec_warps(ncols_dst) * kWarpSize, 1) __global__
   }
 }
 
+// One activation column against rows short enough that llama.cpp's mul_mat_vec_q leaves most of
+// its threads idle: with blocks_per_row * qi / vdr <= 64 every thread of the CUDA block does at
+// most one dot product, and the threads past that count add zeros. This kernel gives each row only
+// row_threads threads (that count rounded up to a power of two), so one CUDA block of four warps
+// computes 128 / row_threads rows. A row's threads hold the same values as llama.cpp's threads
+// 0 to row_threads - 1, and the sums meet in the same order: llama.cpp adds the other warps'
+// partial sums (zeros past the first row_threads threads) to the first warp's and then reduces
+// across the warp, halving the shuffle distance from 16; the shuffles that cross the
+// row_threads boundary only add zeros. So the results equal llama.cpp's bit for bit.
+template <GgmlType type, int row_threads>
+__launch_bounds__(4 * kWarpSize, 1) __global__
+    void mul_mat_vec_q_packed(const void* __restrict__ vx, const void* __restrict__ vy,
+                              const std::int32_t* __restrict__ ids, float* __restrict__ dst,
+                              const std::uint32_t ncols_x, const std::uint32_t nrows_x,
+                              const std::uint32_t nchannels_y, const std::uint32_t stride_row_x,
+                              const std::uint32_t stride_channel_x,
+                              const std::uint32_t stride_channel_y,
+                              const std::uint32_t stride_channel_dst) {
+  static_assert(row_threads == 64 || (row_threads >= 2 && row_threads <= kWarpSize &&
+                                      (row_threads & (row_threads - 1)) == 0),
+                "row_threads is a power of two up to a warp, or two warps");
+  using traits = type_traits<type>;
+  constexpr int qk = traits::qk;
+  constexpr int qi = traits::qi;
+  constexpr int vdr = traits::vdr;
+  constexpr int nwarps = 4;
+  constexpr int lanes = row_threads < kWarpSize ? row_threads : kWarpSize;
+  constexpr int rows_per_cuda_block = nwarps * kWarpSize / row_threads;
+
+  const int tid = kWarpSize * threadIdx.y + threadIdx.x;
+  const int row_in_block = tid / row_threads;
+  const int t = tid % row_threads; // the thread of llama.cpp's CUDA block this one stands for
+  const std::uint32_t row = rows_per_cuda_block * blockIdx.x + row_in_block;
+  const int blocks_per_row_x = ncols_x / qk;
+
+  const std::uint32_t channel_dst = blockIdx.y;
+  std::uint32_t channel_x = 0;
+  std::uint32_t channel_y = channel_dst;
+  if (ids) {
+    const std::int32_t id = ids[channel_dst];
+    if (id < 0) {
+      // a negative id skips the expert, its rows of the result are zero
+      if (t == 0 && row < nrows_x) {
+        dst[channel_dst * stride_channel_dst + row] = 0.0f;
+      }
+      return;
+    }
+    channel_x = id;
+    channel_y = channel_dst % nchannels_y;
+  }
+
+  const block_q8_1* y = ((const block_q8_1*)vy) + channel_y * stride_channel_y;
+  const int kbx = t / (qi / vdr);
+  const int kqs = vdr * (t % (qi / vdr));
+
+  float tmp = 0.0f;
+  if (row < nrows_x && kbx < blocks_per_row_x) {
+    tmp += traits::vec_dot(vx, &y[kbx * (qk / QK8_1)],
+                           channel_x * stride_channel_x + row * stride_row_x + kbx, kqs);
+  }
+
+  if constexpr (row_threads > kWarpSize) {
+    // two warps per row: the second hands its partial sums to the first
+    __shared__ float second_warp[rows_per_cuda_block][kWarpSize];
+    const bool second = t >= kWarpSize;
+    if (second) {
+      second_warp[row_in_block][threadIdx.x] = tmp;
+    }
+    __syncthreads();
+    if (second) {
+      return;
+    }
+    tmp += second_warp[row_in_block][threadIdx.x];
+  }
+
+  tmp = warp_reduce_sum<lanes>(tmp);
+
+  if (t == 0 && row < nrows_x) {
+    dst[channel_dst * stride_channel_dst + row] = tmp;
+  }
+}
+
 // Expert tokens llama.cpp gives to MMVQ on compute capability 8.6
 // (get_mmvq_mmid_max_batch_turing_plus), the bound of mul_mat_vec_q_moe's blocks.
 constexpr int moe_max_tokens(GgmlType type) {
@@ -335,6 +419,61 @@ template <GgmlType type> bool use_small_k(std::uint32_t ncols_x) {
   return nwarps > 1 && blocks_per_row_x < nwarps * blocks_per_iter_1warp;
 }
 
+template <GgmlType type, int row_threads>
+Status launch_packed(const void* vx, const void* vy, const std::int32_t* ids, float* dst,
+                     const MatvecShape& s, cudaStream_t stream) {
+  constexpr int rows_per_block = 4 * kWarpSize / row_threads;
+  const std::int64_t nblocks =
+      (static_cast<std::int64_t>(s.nrows_x) + rows_per_block - 1) / rows_per_block;
+  COOKILLM_RETURN_IF_ERROR(check_grid_x(nblocks));
+  const dim3 grid(static_cast<unsigned>(nblocks), s.nchannels_dst, 1);
+  const dim3 block(kWarpSize, 4, 1);
+  mul_mat_vec_q_packed<type, row_threads><<<grid, block, 0, stream>>>(
+      vx, vy, ids, dst, s.ncols_x, s.nrows_x, s.nchannels_y, s.stride_row_x, s.stride_channel_x,
+      s.stride_channel_y, s.stride_channel_dst);
+  COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
+  return Status::ok();
+}
+
+// The threads mul_mat_vec_q_packed gives each row for one activation column: the threads that
+// hold a block of the row, rounded up to a power of two. 0 where a row needs more than 64 threads,
+// and mul_mat_vec_q runs as llama.cpp does.
+template <GgmlType type> int packed_row_threads(std::uint32_t ncols_x) {
+  using traits = type_traits<type>;
+  const int busy = static_cast<int>(ncols_x) / traits::qk * (traits::qi / traits::vdr);
+  if (busy > 64) {
+    return 0;
+  }
+  int row_threads = 2;
+  while (row_threads < busy) {
+    row_threads *= 2;
+  }
+  return row_threads;
+}
+
+template <GgmlType type>
+Status launch_one_column(const void* vx, const void* vy, const std::int32_t* ids, float* dst,
+                         const MatvecShape& s, cudaStream_t stream) {
+  switch (packed_row_threads<type>(s.ncols_x)) {
+  case 2:
+    return launch_packed<type, 2>(vx, vy, ids, dst, s, stream);
+  case 4:
+    return launch_packed<type, 4>(vx, vy, ids, dst, s, stream);
+  case 8:
+    return launch_packed<type, 8>(vx, vy, ids, dst, s, stream);
+  case 16:
+    return launch_packed<type, 16>(vx, vy, ids, dst, s, stream);
+  case 32:
+    return launch_packed<type, 32>(vx, vy, ids, dst, s, stream);
+  case 64:
+    return launch_packed<type, 64>(vx, vy, ids, dst, s, stream);
+  default:
+    return use_small_k<type>(s.ncols_x)
+               ? launch_matvec<type, 1, true>(vx, vy, ids, dst, s, stream)
+               : launch_matvec<type, 1, false>(vx, vy, ids, dst, s, stream);
+  }
+}
+
 template <GgmlType type>
 Status launch_for_type(const void* vx, const void* vy, const std::int32_t* ids, float* dst,
                        const MatvecShape& s, cudaStream_t stream) {
@@ -354,9 +493,7 @@ Status launch_for_type(const void* vx, const void* vy, const std::int32_t* ids, 
   }
   switch (s.ncols_dst) {
   case 1:
-    return use_small_k<type>(s.ncols_x)
-               ? launch_matvec<type, 1, true>(vx, vy, ids, dst, s, stream)
-               : launch_matvec<type, 1, false>(vx, vy, ids, dst, s, stream);
+    return launch_one_column<type>(vx, vy, ids, dst, s, stream);
   case 2:
     return launch_matvec<type, 2, false>(vx, vy, ids, dst, s, stream);
   case 3:
