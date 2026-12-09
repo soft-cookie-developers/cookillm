@@ -2,9 +2,9 @@
 // cookiLLM does not build (see README.md here). The bodies are llama.cpp's, from ggml/src/ggml.c at
 // the commit in README.md, except where noted:
 //
-// - ggml_type_size and ggml_blck_size read a table of the types cookiLLM hands to ggml-cuda,
-//   built from the block layouts in ggml-common.h instead of ggml.c's table of every type; any
-//   other type aborts.
+// - ggml_type_size, ggml_blck_size, ggml_type_name and ggml_is_quantized read a table of the types
+//   cookiLLM hands to ggml-cuda, built from the block layouts in ggml-common.h and the names in
+//   ggml.c's type_traits instead of ggml.c's table of every type; any other type aborts.
 // - ggml_log_internal prints to stderr, as llama.cpp's default log callback does.
 // - cookiLLM's tensors have no ggml backend buffer. A tensor's buffer is either null or
 //   cookillm_ggml_weights_buffer(), which marks the checkpoint's weights: ggml-cuda asks a buffer
@@ -23,42 +23,43 @@ namespace {
 struct TypeTraits {
   std::int64_t blck_size = 0;
   std::size_t type_size = 0;
+  const char* name = nullptr;
 };
 
 TypeTraits traits(ggml_type type) {
   switch (type) {
   case GGML_TYPE_F32:
-    return {1, sizeof(float)};
+    return {1, sizeof(float), "f32"};
   case GGML_TYPE_F16:
-    return {1, sizeof(ggml_half)};
+    return {1, sizeof(ggml_half), "f16"};
   case GGML_TYPE_BF16:
-    return {1, sizeof(ggml_bf16_t)};
+    return {1, sizeof(ggml_bf16_t), "bf16"};
   case GGML_TYPE_I32:
-    return {1, sizeof(std::int32_t)};
+    return {1, sizeof(std::int32_t), "i32"};
   case GGML_TYPE_Q8_0:
-    return {QK8_0, sizeof(block_q8_0)};
+    return {QK8_0, sizeof(block_q8_0), "q8_0"};
   case GGML_TYPE_Q8_1:
-    return {QK8_1, sizeof(block_q8_1)};
+    return {QK8_1, sizeof(block_q8_1), "q8_1"};
   case GGML_TYPE_Q4_K:
-    return {QK_K, sizeof(block_q4_K)};
+    return {QK_K, sizeof(block_q4_K), "q4_K"};
   case GGML_TYPE_Q5_K:
-    return {QK_K, sizeof(block_q5_K)};
+    return {QK_K, sizeof(block_q5_K), "q5_K"};
   case GGML_TYPE_Q6_K:
-    return {QK_K, sizeof(block_q6_K)};
+    return {QK_K, sizeof(block_q6_K), "q6_K"};
   case GGML_TYPE_IQ1_M:
-    return {QK_K, sizeof(block_iq1_m)};
+    return {QK_K, sizeof(block_iq1_m), "iq1_m"};
   case GGML_TYPE_IQ2_XXS:
-    return {QK_K, sizeof(block_iq2_xxs)};
+    return {QK_K, sizeof(block_iq2_xxs), "iq2_xxs"};
   case GGML_TYPE_IQ2_XS:
-    return {QK_K, sizeof(block_iq2_xs)};
+    return {QK_K, sizeof(block_iq2_xs), "iq2_xs"};
   case GGML_TYPE_IQ2_S:
-    return {QK_K, sizeof(block_iq2_s)};
+    return {QK_K, sizeof(block_iq2_s), "iq2_s"};
   case GGML_TYPE_IQ3_XXS:
-    return {QK_K, sizeof(block_iq3_xxs)};
+    return {QK_K, sizeof(block_iq3_xxs), "iq3_xxs"};
   case GGML_TYPE_IQ3_S:
-    return {QK_K, sizeof(block_iq3_s)};
+    return {QK_K, sizeof(block_iq3_s), "iq3_s"};
   case GGML_TYPE_IQ4_XS:
-    return {QK_K, sizeof(block_iq4_xs)};
+    return {QK_K, sizeof(block_iq4_xs), "iq4_xs"};
   default:
     GGML_ABORT("ggml type %d is not one cookiLLM hands to ggml-cuda", static_cast<int>(type));
   }
@@ -79,6 +80,20 @@ int64_t ggml_blck_size(enum ggml_type type) {
 
 size_t ggml_type_size(enum ggml_type type) {
   return traits(type).type_size;
+}
+
+const char* ggml_type_name(enum ggml_type type) {
+  return traits(type).name;
+}
+
+// Every type in the table with blocks of more than one value is quantized, as in ggml.c.
+bool ggml_is_quantized(enum ggml_type type) {
+  return traits(type).blck_size > 1;
+}
+
+int64_t ggml_nrows(const struct ggml_tensor* tensor) {
+  static_assert(GGML_MAX_DIMS == 4, "GGML_MAX_DIMS is not 4 - update this function");
+  return tensor->ne[1] * tensor->ne[2] * tensor->ne[3];
 }
 
 int64_t ggml_nelements(const struct ggml_tensor* tensor) {
