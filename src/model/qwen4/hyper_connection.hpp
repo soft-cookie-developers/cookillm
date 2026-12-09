@@ -29,10 +29,11 @@ Result<Mixer> load_mixer(Backend& backend, DeviceArena& arena, const GgufCheckpo
                          const std::string& prefix, const Config& config, bool injects);
 
 // mixed (F32 [n, hidden]) from the streams (F32 [n, hc, hidden]); inject (F32 [n, hc]) too when
-// the mixer injects, otherwise pass an empty view. Intermediates come from `scratch` and are given
-// back.
+// the mixer injects, otherwise pass an empty view. mixed_q8, when not empty, receives the q8_1 form
+// of mixed (allocate_q8) for the products that read it. Intermediates come from `scratch` and are
+// given back.
 Status mix(Backend& backend, DeviceArena& scratch, const TensorView& mixed,
-           const TensorView& inject, const TensorView& streams, const Mixer& mixer,
-           const Config& config);
+           const TensorView& mixed_q8, const TensorView& inject, const TensorView& streams,
+           const Mixer& mixer, const Config& config);
 
 } // namespace cookillm::qwen4

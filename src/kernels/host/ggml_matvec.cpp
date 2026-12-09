@@ -53,11 +53,9 @@ float swiglu(float gate, float up) {
 
 } // namespace
 
-void quantize_q8_1(const TensorView& out, const TensorView& in) {
-  const std::int64_t rows = in.shape()[0];
-  const std::int64_t cols = in.shape()[1];
-  const auto* x = static_cast<const float*>(in.data());
-  auto* y = static_cast<std::uint8_t*>(out.data());
+namespace {
+
+void quantize_rows(std::uint8_t* y, const float* x, std::int64_t rows, std::int64_t cols) {
   for (std::int64_t r = 0; r < rows; ++r) {
     for (std::int64_t b = 0; b < cols / kQ8_1Values; ++b) {
       const float* xb = x + r * cols + b * kQ8_1Values;
@@ -78,6 +76,21 @@ void quantize_q8_1(const TensorView& out, const TensorView& in) {
       std::memcpy(block, ds, sizeof(ds));
     }
   }
+}
+
+} // namespace
+
+void quantize_q8_1(const TensorView& out, const TensorView& in) {
+  quantize_rows(static_cast<std::uint8_t*>(out.data()), static_cast<const float*>(in.data()),
+                in.shape()[0], in.shape()[1]);
+}
+
+void quantize_q8_1_output(const TensorView& q8, const TensorView& values) {
+  if (q8.rank() == 0) {
+    return;
+  }
+  quantize_rows(static_cast<std::uint8_t*>(q8.data()), static_cast<const float*>(values.data()),
+                q8.shape()[0], q8.shape()[1] / kQ8_1Bytes * kQ8_1Values);
 }
 
 void ggml_matvec(const TensorView& out, const TensorView& weights, GgmlType type,

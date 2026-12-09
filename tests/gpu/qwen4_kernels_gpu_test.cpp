@@ -17,6 +17,7 @@
 #include "kernels/f32_norm.hpp"
 #include "kernels/f32_rope.hpp"
 #include "kernels/gated_delta_f32.hpp"
+#include "kernels/ggml_matvec.hpp"
 #include "kernels/hyper_connection.hpp"
 #include "kernels/moe_routing.hpp"
 #include "kernels/ngram_embedding.hpp"
@@ -130,6 +131,24 @@ protected:
 
   template <typename T> void expect_equal(const Buffer& b) {
     EXPECT_EQ(device_values<T>(b), host_values<T>(b));
+  }
+
+  Buffer q8_for(std::int64_t rows, std::int64_t cols) {
+    const std::int64_t width = cols / 32 * kQ8_1BlockBytes;
+    return make(DType::kU8, Dims({rows, width}),
+                std::vector<std::uint8_t>(static_cast<std::size_t>(rows * width)));
+  }
+
+  // The q8_1 bytes a kernel wrote beside its GPU output `values`, read as [rows, cols], are the
+  // bytes quantize_q8_1 makes of that output on the GPU.
+  void expect_quantized_output(const Buffer& q8, const Buffer& values, std::int64_t rows,
+                               std::int64_t cols) {
+    Buffer want = q8_for(rows, cols);
+    const TensorView flat =
+        TensorView::contiguous(values.device, DType::kF32, Dims({rows, cols}), Device::kCuda)
+            .value();
+    ASSERT_TRUE(quantize_q8_1(gpu_, device(want), flat).is_ok());
+    EXPECT_EQ(device_values<std::uint8_t>(q8), device_values<std::uint8_t>(want));
   }
 
   HostBackend cpu_;
@@ -254,6 +273,48 @@ TEST_F(Qwen4KernelsGpu, HyperConnectionSteps) {
   expect_close(res, 4.0f);
 }
 
+// The kernels that quantize what they produce, a mixer's norm, low-rank activation and mix, give
+// the q8_1 bytes of the separate quantize_q8_1 kernel. That kernel is built with -use_fast_math and
+// these are not, so blocks of zeros, of subnormal values and of values whose scale is subnormal
+// check that the quantization does not depend on the flag.
+TEST_F(Qwen4KernelsGpu, KernelsThatQuantizeTheirOutputMatchQuantizeQ81) {
+  const std::int64_t n = 2, hc = 4, dim = 2048, low_rank = 256;
+  Buffer streams = random({n, hc, dim}, 70);
+  std::vector<float> weights(static_cast<std::size_t>(hc * dim));
+  std::mt19937 rng(71);
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  for (std::size_t i = 0; i < weights.size(); ++i) {
+    const std::size_t block = i / 32;
+    const float tiny = block % 3 == 0 ? 0.0f : (block % 3 == 1 ? 1.0e-40f : 1.0e-37f);
+    weights[i] = block < 24 ? tiny * normal(rng) : normal(rng);
+  }
+  Buffer norm = make(DType::kF32, Dims({hc, dim}), weights);
+  Buffer xn = zeros({n, hc, dim});
+  Buffer xn_q8 = q8_for(n, hc * dim);
+  ASSERT_TRUE(rms_norm_f32(gpu_, device(xn), device(streams), device(norm), 1.0e-6f, device(xn_q8))
+                  .is_ok());
+  expect_quantized_output(xn_q8, xn, n, hc * dim);
+
+  Buffer proj = random({n, low_rank + hc}, 72, 4.0f);
+  Buffer lo = zeros({n, low_rank});
+  Buffer inject = zeros({n, hc});
+  Buffer lo_q8 = q8_for(n, low_rank);
+  ASSERT_TRUE(
+      hc_low_rank(gpu_, device(lo), device(inject), device(proj), hc, device(lo_q8)).is_ok());
+  expect_quantized_output(lo_q8, lo, n, low_rank);
+  Buffer inject_alone = zeros({n, hc});
+  Buffer lo_alone = zeros({n, low_rank});
+  ASSERT_TRUE(hc_low_rank(gpu_, device(lo_alone), device(inject_alone), device(proj), hc).is_ok());
+  EXPECT_EQ(device_values<float>(lo), device_values<float>(lo_alone));
+  EXPECT_EQ(device_values<float>(inject), device_values<float>(inject_alone));
+
+  Buffer gate = random({n, hc, dim}, 73, 2.0f);
+  Buffer mixed = zeros({n, dim});
+  Buffer mixed_q8 = q8_for(n, dim);
+  ASSERT_TRUE(hc_mix(gpu_, device(mixed), device(xn), device(gate), device(mixed_q8)).is_ok());
+  expect_quantized_output(mixed_q8, mixed, n, dim);
+}
+
 TEST_F(Qwen4KernelsGpu, MoeRoutingAndCombine) {
   const std::int64_t n = 3, experts = 256, k = 8, dim = 2048;
   std::mt19937 rng(19);
@@ -367,8 +428,7 @@ TEST_F(Qwen4KernelsGpu, AttentionOverTwoSlotsOfDifferentLengths) {
     Buffer out = zeros({2, heads, d});
     Buffer workspace = bytes(attention_decode_workspace_bytes(2, heads, d));
     ASSERT_TRUE(attention_decode_f16kv(cpu_, host(out), host(q), host(k_cache), host(v_cache),
-                                       host(slots), host(positions), 1.0f / 16.0f,
-                                       host(workspace))
+                                       host(slots), host(positions), 1.0f / 16.0f, host(workspace))
                     .is_ok());
     ASSERT_TRUE(attention_decode_f16kv(gpu_, device(out), device(q), device(k_cache),
                                        device(v_cache), device(slots), device(positions),
@@ -394,8 +454,8 @@ TEST_F(Qwen4KernelsGpu, AttentionOverLongContexts) {
   Buffer write_positions = ints(all_positions);
   Buffer k = random({capacity, kv_heads, d}, 400, 2.0f);
   Buffer v = random({capacity, kv_heads, d}, 401);
-  ASSERT_TRUE(write_kv_f16(cpu_, host(k_cache), host(v_cache), host(k), host(v),
-                           host(write_slots), host(write_positions))
+  ASSERT_TRUE(write_kv_f16(cpu_, host(k_cache), host(v_cache), host(k), host(v), host(write_slots),
+                           host(write_positions))
                   .is_ok());
   ASSERT_TRUE(write_kv_f16(gpu_, device(k_cache), device(v_cache), device(k), device(v),
                            device(write_slots), device(write_positions))
@@ -408,8 +468,7 @@ TEST_F(Qwen4KernelsGpu, AttentionOverLongContexts) {
     Buffer out = zeros({1, heads, d});
     Buffer workspace = bytes(attention_decode_workspace_bytes(1, heads, d));
     ASSERT_TRUE(attention_decode_f16kv(cpu_, host(out), host(q), host(k_cache), host(v_cache),
-                                       host(slots), host(positions), 1.0f / 16.0f,
-                                       host(workspace))
+                                       host(slots), host(positions), 1.0f / 16.0f, host(workspace))
                     .is_ok());
     ASSERT_TRUE(attention_decode_f16kv(gpu_, device(out), device(q), device(k_cache),
                                        device(v_cache), device(slots), device(positions),

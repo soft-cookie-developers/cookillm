@@ -33,15 +33,19 @@ Status hc_expand(Backend& backend, const TensorView& res, const TensorView& x);
 //   proj    F32 [n, low_rank + inject columns], contiguous
 //   lo      F32 [n, low_rank], contiguous
 //   inject  F32 [n, hc] contiguous, or an empty view (rank 0) for a mixer without one
+//   lo_q8   U8 [n, low_rank / 32 * 36], or an empty view: when given, lo is also written there
+//           as quantize_q8_1 writes it
 Status hc_low_rank(Backend& backend, const TensorView& lo, const TensorView& inject,
-                   const TensorView& proj, int hc);
+                   const TensorView& proj, int hc, const TensorView& lo_q8 = TensorView());
 
 // out[t] = sum over s of xn[t][s] * sigmoid(gate[t][s]), divided by hc.
 //
 //   xn, gate  F32 [n, hc, dim], contiguous
 //   out       F32 [n, dim], contiguous
-Status hc_mix(Backend& backend, const TensorView& out, const TensorView& xn,
-              const TensorView& gate);
+//   q8        U8 [n, dim / 32 * 36], or an empty view: when given, out is also written there as
+//             quantize_q8_1 writes it
+Status hc_mix(Backend& backend, const TensorView& out, const TensorView& xn, const TensorView& gate,
+              const TensorView& q8 = TensorView());
 
 // res[t][s] += block[t] * 2 * sigmoid(inject[t][s]).
 //

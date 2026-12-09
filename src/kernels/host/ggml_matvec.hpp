@@ -10,6 +10,10 @@ namespace cookillm::host {
 
 void quantize_q8_1(const TensorView& out, const TensorView& in);
 
+// quantize_q8_1 into q8 (U8 [rows, cols / 32 * 36]) of the contiguous F32 values of `values`, read
+// as [rows, cols] whatever their shape. Does nothing for an empty q8.
+void quantize_q8_1_output(const TensorView& q8, const TensorView& values);
+
 void ggml_matvec(const TensorView& out, const TensorView& weights, GgmlType type,
                  const TensorView& in);
 

@@ -86,18 +86,22 @@ int ggml_matvec_experts_max_tokens(GgmlType type) {
   }
 }
 
+Status check_q8_1_output(const Backend& backend, const TensorView& q8, std::int64_t rows,
+                         std::int64_t cols, const char* kernel, const char* name) {
+  COOKILLM_RETURN_IF_ERROR(check_matrix(backend, q8, kernel, name, DType::kU8));
+  if (cols % kQ8_1Values != 0) {
+    return kernel_checks::invalid(kernel, std::string(name) + " holds rows of " +
+                                              std::to_string(cols) +
+                                              " values, not a multiple of 32");
+  }
+  return check_shape(q8, Dims({rows, cols / kQ8_1Values * kQ8_1BlockBytes}), kernel, name);
+}
+
 Status quantize_q8_1(Backend& backend, const TensorView& out, const TensorView& in) {
   constexpr const char* kName = "quantize_q8_1";
   COOKILLM_RETURN_IF_ERROR(check_matrix(backend, in, kName, "in", DType::kF32));
-  COOKILLM_RETURN_IF_ERROR(check_matrix(backend, out, kName, "out", DType::kU8));
-  const std::int64_t rows = in.shape()[0];
-  const std::int64_t cols = in.shape()[1];
-  if (cols % kQ8_1Values != 0) {
-    return kernel_checks::invalid(kName, "in has " + std::to_string(cols) +
-                                             " columns, not a multiple of 32");
-  }
   COOKILLM_RETURN_IF_ERROR(
-      check_shape(out, Dims({rows, cols / kQ8_1Values * kQ8_1BlockBytes}), kName, "out"));
+      check_q8_1_output(backend, out, in.shape()[0], in.shape()[1], kName, "out"));
 
   switch (backend.device()) {
   case Device::kHost:

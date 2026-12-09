@@ -174,10 +174,9 @@ std::size_t scratch_bytes(const Config& config, std::int64_t n) {
       4 * sizeof(float) *
       (4 * hc_width + 2 * expert_width + static_cast<std::size_t>(config.conv_channels()) +
        static_cast<std::size_t>(config.value_width()));
-  const auto attention_workspace = static_cast<std::size_t>(
-      attention_decode_workspace_bytes(1, config.heads, config.head_dim));
-  return static_cast<std::size_t>(n) * (per_row + attention_workspace) +
-         64 * kAllocationAlignment;
+  const auto attention_workspace =
+      static_cast<std::size_t>(attention_decode_workspace_bytes(1, config.heads, config.head_dim));
+  return static_cast<std::size_t>(n) * (per_row + attention_workspace) + 64 * kAllocationAlignment;
 }
 
 Result<HostStep> prepare_step(std::span<const StepRow> rows, const Model& model,
@@ -291,9 +290,10 @@ Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& lo
       }
 
       const DeviceArena::Mark layer_start = scratch.mark();
-      COOKILLM_RETURN_IF_ERROR(mix(backend, scratch, x, inject, streams, layer.attn_mixer, config));
       TensorView q8;
-      COOKILLM_ASSIGN_OR_RETURN(q8, quantize(backend, scratch, x));
+      COOKILLM_ASSIGN_OR_RETURN(q8, allocate_q8(backend, scratch, n, config.hidden));
+      COOKILLM_RETURN_IF_ERROR(
+          mix(backend, scratch, x, q8, inject, streams, layer.attn_mixer, config));
       if (layer.recurrent) {
         COOKILLM_RETURN_IF_ERROR(deltanet_decode(backend, scratch, block, x, q8, layer.deltanet,
                                                  *cache.deltanet[static_cast<std::size_t>(il)],
@@ -306,16 +306,21 @@ Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& lo
       COOKILLM_RETURN_IF_ERROR(hc_combine(backend, streams, block, inject));
       COOKILLM_RETURN_IF_ERROR(scratch.release_to(layer_start));
 
-      COOKILLM_RETURN_IF_ERROR(mix(backend, scratch, x, inject, streams, layer.ffn_mixer, config));
-      COOKILLM_ASSIGN_OR_RETURN(q8, quantize(backend, scratch, x));
+      COOKILLM_ASSIGN_OR_RETURN(q8, allocate_q8(backend, scratch, n, config.hidden));
+      COOKILLM_RETURN_IF_ERROR(
+          mix(backend, scratch, x, q8, inject, streams, layer.ffn_mixer, config));
       COOKILLM_RETURN_IF_ERROR(moe_decode(backend, scratch, block, x, q8, layer.moe, step, config));
       COOKILLM_RETURN_IF_ERROR(hc_combine(backend, streams, block, inject));
       COOKILLM_RETURN_IF_ERROR(scratch.release_to(layer_start));
     }
 
+    TensorView q8;
+    if (model.output.quantized()) {
+      COOKILLM_ASSIGN_OR_RETURN(q8, allocate_q8(backend, scratch, n, config.hidden));
+    }
     COOKILLM_RETURN_IF_ERROR(
-        mix(backend, scratch, x, TensorView(), streams, model.head_mixer, config));
-    return linear(backend, scratch, logits, x, model.output);
+        mix(backend, scratch, x, q8, TensorView(), streams, model.head_mixer, config));
+    return linear(backend, scratch, logits, x, model.output, q8);
   }();
   // Work on the backend runs in order: the next user of this memory runs after this step.
   COOKILLM_RETURN_IF_ERROR(scratch.release_to(before));

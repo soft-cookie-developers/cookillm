@@ -12,6 +12,7 @@
 #include "kernels/f32_norm.hpp"
 #include "kernels/f32_rope.hpp"
 #include "kernels/gated_delta_f32.hpp"
+#include "kernels/ggml_matvec.hpp"
 #include "kernels/hyper_connection.hpp"
 #include "kernels/moe_routing.hpp"
 #include "kernels/ngram_embedding.hpp"
@@ -169,6 +170,64 @@ TEST(F32Activation, SwigluAndSigmoidMul) {
   for (int i = 0; i < 12; ++i) {
     EXPECT_FLOAT_EQ(out[i], up[i] * sigmoid(gate[i]));
   }
+}
+
+// The q8_1 form a mixer's norm, low-rank activation and mix write beside their output is
+// quantize_q8_1 of that output; rows whose length is not a multiple of 32 are refused.
+TEST(HyperConnection, KernelsWriteTheQ81FormOfTheirOutput) {
+  HostBackend backend;
+  const int n = 2, hc = 4, dim = 64, low_rank = 32;
+  const auto q8_bytes = [](int rows, int cols) {
+    return std::vector<std::uint8_t>(static_cast<std::size_t>(rows * cols / 32 * kQ8_1BlockBytes));
+  };
+  const auto q8_view = [](std::vector<std::uint8_t>& bytes, int rows) {
+    return view(bytes, DType::kU8, Dims({rows, static_cast<std::int64_t>(bytes.size()) / rows}));
+  };
+  const auto expect_quantized = [&](std::vector<std::uint8_t>& got, std::vector<float>& values,
+                                    int rows) {
+    std::vector<std::uint8_t> want(got.size());
+    const auto cols = static_cast<std::int64_t>(values.size()) / rows;
+    ASSERT_TRUE(quantize_q8_1(backend, q8_view(want, rows), f32(values, {rows, cols})).is_ok());
+    EXPECT_EQ(got, want);
+  };
+
+  std::vector<float> streams = random_values(n * hc * dim, 40);
+  std::vector<float> weight = random_values(hc * dim, 41);
+  std::vector<float> xn(n * hc * dim);
+  std::vector<std::uint8_t> xn_q8 = q8_bytes(n, hc * dim);
+  ASSERT_TRUE(rms_norm_f32(backend, f32(xn, {n, hc, dim}), f32(streams, {n, hc, dim}),
+                           f32(weight, {hc, dim}), 1e-6f, q8_view(xn_q8, n))
+                  .is_ok());
+  expect_quantized(xn_q8, xn, n);
+
+  std::vector<float> proj = random_values(n * (low_rank + hc), 42);
+  std::vector<float> lo(n * low_rank);
+  std::vector<float> inject(n * hc);
+  std::vector<std::uint8_t> lo_q8 = q8_bytes(n, low_rank);
+  ASSERT_TRUE(hc_low_rank(backend, f32(lo, {n, low_rank}), f32(inject, {n, hc}),
+                          f32(proj, {n, low_rank + hc}), hc, q8_view(lo_q8, n))
+                  .is_ok());
+  expect_quantized(lo_q8, lo, n);
+
+  std::vector<float> gate = random_values(n * hc * dim, 43);
+  std::vector<float> mixed(n * dim);
+  std::vector<std::uint8_t> mixed_q8 = q8_bytes(n, dim);
+  ASSERT_TRUE(hc_mix(backend, f32(mixed, {n, dim}), f32(xn, {n, hc, dim}), f32(gate, {n, hc, dim}),
+                     q8_view(mixed_q8, n))
+                  .is_ok());
+  expect_quantized(mixed_q8, mixed, n);
+
+  // A q8_1 form of the wrong size, and rows of 20 values, which q8_1 does not divide.
+  std::vector<std::uint8_t> short_q8 = q8_bytes(n, dim - 32);
+  EXPECT_FALSE(hc_mix(backend, f32(mixed, {n, dim}), f32(xn, {n, hc, dim}), f32(gate, {n, hc, dim}),
+                      q8_view(short_q8, n))
+                   .is_ok());
+  std::vector<float> odd(n * 20);
+  std::vector<float> odd_proj(n * 20);
+  std::vector<std::uint8_t> odd_q8(static_cast<std::size_t>(n * kQ8_1BlockBytes));
+  EXPECT_FALSE(hc_low_rank(backend, f32(odd, {n, 20}), TensorView(), f32(odd_proj, {n, 20}), hc,
+                           q8_view(odd_q8, n))
+                   .is_ok());
 }
 
 TEST(HyperConnection, ExpandMixAndCombine) {
@@ -409,11 +468,12 @@ TEST(AttentionF16kv, AttendsEveryWrittenPositionWithFloat16KeysAndValues) {
     std::vector<float> out(heads * dim);
     std::vector<std::uint8_t> workspace(
         static_cast<std::size_t>(attention_decode_workspace_bytes(1, heads, dim)));
-    ASSERT_TRUE(attention_decode_f16kv(
-                    backend, f32(out, {1, heads, dim}), f32(q, {1, heads, dim}),
-                    view(k_cache, DType::kF16, cache_shape), view(v_cache, DType::kF16, cache_shape),
-                    i32(slots, {1}), i32(positions, {1}), scale,
-                    view(workspace, DType::kU8, Dims({static_cast<std::int64_t>(workspace.size())})))
+    ASSERT_TRUE(attention_decode_f16kv(backend, f32(out, {1, heads, dim}), f32(q, {1, heads, dim}),
+                                       view(k_cache, DType::kF16, cache_shape),
+                                       view(v_cache, DType::kF16, cache_shape), i32(slots, {1}),
+                                       i32(positions, {1}), scale,
+                                       view(workspace, DType::kU8,
+                                            Dims({static_cast<std::int64_t>(workspace.size())})))
                     .is_ok());
     const auto rounded = [](float f) { return f16_bits_to_float(float_to_f16_bits(f)); };
     std::vector<float> want;

@@ -17,6 +17,7 @@
 // it is in real models.
 
 #include "core/cuda_check.hpp"
+#include "kernels/cuda/ggml/quantize_q8_1.cuh"
 #include "kernels/cuda/ggml/vecdotq.cuh"
 #include "kernels/cuda/ggml_matvec.hpp"
 #include "kernels/cuda/launch.hpp"
@@ -41,14 +42,6 @@ template <int width> __device__ __forceinline__ float warp_reduce_sum(float x) {
   return x;
 }
 
-template <int width> __device__ __forceinline__ float warp_reduce_max(float x) {
-#pragma unroll
-  for (int offset = width / 2; offset > 0; offset >>= 1) {
-    x = fmaxf(x, __shfl_xor_sync(kFullMask, x, offset, width));
-  }
-  return x;
-}
-
 // ggml_cuda_op_silu_single in llama.cpp's unary.cuh, for the gate of a fused SwiGLU.
 __device__ __forceinline__ float silu(float x) {
   return x / (1.0f + expf(-x));
@@ -62,29 +55,8 @@ __launch_bounds__(kQuantizeBlockSize, 1) __global__
   if (i0 >= ncols) {
     return;
   }
-  const std::int64_t i1 = blockIdx.y;
-  const std::int64_t i_cont = i1 * ncols + i0;
-
-  const std::int64_t ib = i_cont / QK8_1;  // block index
-  const std::int64_t iqs = i_cont % QK8_1; // quant index
-
-  const float xi = x[i_cont];
-  float amax = fabsf(xi);
-
-  amax = warp_reduce_max<QK8_1>(amax);
-
-  const float d = amax / 127.0f;
-  const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
-
-  const int sum = __reduce_add_sync(kFullMask, static_cast<int>(q));
-
-  y[ib].qs[iqs] = q;
-
-  if (iqs > 0) {
-    return;
-  }
-
-  y[ib].ds = make_half2(d, d * sum);
+  const std::int64_t i_cont = blockIdx.y * ncols + i0;
+  ggml::quantize_q8_1_lane(x[i_cont], &y[i_cont / QK8_1], static_cast<int>(i_cont % QK8_1));
 }
 
 // Warps per CUDA block and rows per CUDA block, from calc_nwarps and calc_rows_per_block for the
