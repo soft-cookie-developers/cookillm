@@ -230,6 +230,40 @@ TEST(HyperConnection, KernelsWriteTheQ81FormOfTheirOutput) {
                    .is_ok());
 }
 
+TEST(HyperConnection, CombineNormIsCombineThenNorm) {
+  HostBackend backend;
+  const int n = 2, hc = 4, dim = 64;
+  std::vector<float> res = random_values(n * hc * dim, 50);
+  std::vector<float> res_apart = res;
+  std::vector<float> block = random_values(n * dim, 51);
+  std::vector<float> inject = random_values(n * hc, 52);
+  std::vector<float> weight = random_values(dim, 53);
+  std::vector<float> xn(n * hc * dim);
+  std::vector<float> xn_apart(n * hc * dim);
+  std::vector<std::uint8_t> q8(static_cast<std::size_t>(n * hc * dim / 32 * kQ8_1BlockBytes));
+  std::vector<std::uint8_t> q8_apart(q8.size());
+  const Dims q8_shape({n, hc * dim / 32 * kQ8_1BlockBytes});
+  ASSERT_TRUE(hc_combine_norm(backend, f32(res, {n, hc, dim}), f32(block, {n, dim}),
+                              f32(inject, {n, hc}), f32(xn, {n, hc, dim}), f32(weight, {1, dim}),
+                              1e-6f, view(q8, DType::kU8, q8_shape))
+                  .is_ok());
+  ASSERT_TRUE(
+      hc_combine(backend, f32(res_apart, {n, hc, dim}), f32(block, {n, dim}), f32(inject, {n, hc}))
+          .is_ok());
+  ASSERT_TRUE(rms_norm_f32(backend, f32(xn_apart, {n, hc, dim}), f32(res_apart, {n, hc, dim}),
+                           f32(weight, {1, dim}), 1e-6f, view(q8_apart, DType::kU8, q8_shape))
+                  .is_ok());
+  EXPECT_EQ(res, res_apart);
+  EXPECT_EQ(xn, xn_apart);
+  EXPECT_EQ(q8, q8_apart);
+  // A weight for 3 of the 4 streams.
+  std::vector<float> three(3 * dim);
+  EXPECT_FALSE(hc_combine_norm(backend, f32(res, {n, hc, dim}), f32(block, {n, dim}),
+                               f32(inject, {n, hc}), f32(xn, {n, hc, dim}), f32(three, {3, dim}),
+                               1e-6f)
+                   .is_ok());
+}
+
 TEST(HyperConnection, ExpandMixAndCombine) {
   HostBackend backend;
   const int n = 2, hc = 4, dim = 3, low_rank = 5;

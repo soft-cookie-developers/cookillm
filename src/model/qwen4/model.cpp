@@ -3,6 +3,7 @@
 #include "core/allocator.hpp"
 #include "kernels/attention_f16kv.hpp"
 #include "kernels/embedding.hpp"
+#include "kernels/ggml_matvec.hpp"
 #include "kernels/hyper_connection.hpp"
 #include "model/qwen4/state.hpp"
 
@@ -166,7 +167,8 @@ std::size_t scratch_bytes(const Config& config, std::int64_t n) {
   // A bound on what the largest block holds at once: the mixer's normed streams and gate, or the
   // experts' gate, up and down outputs with their q8_1 forms, each a few times the
   // hyper-connection width per token, with an allocation's alignment for each of the few dozen
-  // tensors a block allocates. Attention adds its workspace of partial sums.
+  // tensors a block allocates. Attention adds its workspace of partial sums, and the streams normed
+  // for the next mixer, with their q8_1 form, are held across each block.
   const auto hc_width = static_cast<std::size_t>(config.hc) * config.hidden;
   const auto expert_width =
       static_cast<std::size_t>(config.experts_used) * (2 * config.expert_ffn + config.hidden);
@@ -176,7 +178,10 @@ std::size_t scratch_bytes(const Config& config, std::int64_t n) {
        static_cast<std::size_t>(config.value_width()));
   const auto attention_workspace =
       static_cast<std::size_t>(attention_decode_workspace_bytes(1, config.heads, config.head_dim));
-  return static_cast<std::size_t>(n) * (per_row + attention_workspace) + 64 * kAllocationAlignment;
+  const std::size_t normed =
+      hc_width * sizeof(float) + hc_width / 32 * static_cast<std::size_t>(kQ8_1BlockBytes);
+  return static_cast<std::size_t>(n) * (per_row + attention_workspace + normed) +
+         64 * kAllocationAlignment;
 }
 
 Result<HostStep> prepare_step(std::span<const StepRow> rows, const Model& model,
@@ -282,18 +287,36 @@ Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& lo
     COOKILLM_ASSIGN_OR_RETURN(inject,
                               allocate(backend, scratch, DType::kF32, Dims({n, config.hc})));
 
+    // After each block the residual update runs with the norm of the mixer that reads the streams
+    // next, unless the n-gram embedding changes the streams in between.
+    NormedStreams normed;
+    COOKILLM_ASSIGN_OR_RETURN(normed, allocate_normed(backend, scratch, n, config));
+    bool streams_normed = false;
+    const auto next_mixer = [&](int il) -> const Mixer* {
+      if (il + 1 == config.layers) {
+        return &model.head_mixer;
+      }
+      if (model.ngram && il + 1 == config.ngram.layer) {
+        return nullptr;
+      }
+      return &model.layers[static_cast<std::size_t>(il + 1)].attn_mixer;
+    };
+
     for (int il = 0; il < config.layers; ++il) {
       const Layer& layer = model.layers[static_cast<std::size_t>(il)];
       if (model.ngram && il == config.ngram.layer) {
         COOKILLM_RETURN_IF_ERROR(ngram_decode(backend, scratch, streams, inputs.ngram, *model.ngram,
                                               *cache.ngram, step, config));
       }
+      if (!streams_normed) {
+        COOKILLM_RETURN_IF_ERROR(norm_streams(backend, normed, streams, layer.attn_mixer, config));
+      }
 
       const DeviceArena::Mark layer_start = scratch.mark();
       TensorView q8;
       COOKILLM_ASSIGN_OR_RETURN(q8, allocate_q8(backend, scratch, n, config.hidden));
       COOKILLM_RETURN_IF_ERROR(
-          mix(backend, scratch, x, q8, inject, streams, layer.attn_mixer, config));
+          mix(backend, scratch, x, q8, inject, normed, layer.attn_mixer, config));
       if (layer.recurrent) {
         COOKILLM_RETURN_IF_ERROR(deltanet_decode(backend, scratch, block, x, q8, layer.deltanet,
                                                  *cache.deltanet[static_cast<std::size_t>(il)],
@@ -303,23 +326,31 @@ Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& lo
                                                   *cache.attention[static_cast<std::size_t>(il)],
                                                   step, config));
       }
-      COOKILLM_RETURN_IF_ERROR(hc_combine(backend, streams, block, inject));
+      COOKILLM_RETURN_IF_ERROR(
+          combine_and_norm(backend, normed, streams, block, inject, layer.ffn_mixer, config));
       COOKILLM_RETURN_IF_ERROR(scratch.release_to(layer_start));
 
       COOKILLM_ASSIGN_OR_RETURN(q8, allocate_q8(backend, scratch, n, config.hidden));
       COOKILLM_RETURN_IF_ERROR(
-          mix(backend, scratch, x, q8, inject, streams, layer.ffn_mixer, config));
+          mix(backend, scratch, x, q8, inject, normed, layer.ffn_mixer, config));
       COOKILLM_RETURN_IF_ERROR(moe_decode(backend, scratch, block, x, q8, layer.moe, step, config));
-      COOKILLM_RETURN_IF_ERROR(hc_combine(backend, streams, block, inject));
+      const Mixer* next = next_mixer(il);
+      streams_normed = next != nullptr;
+      COOKILLM_RETURN_IF_ERROR(
+          next != nullptr ? combine_and_norm(backend, normed, streams, block, inject, *next, config)
+                          : hc_combine(backend, streams, block, inject));
       COOKILLM_RETURN_IF_ERROR(scratch.release_to(layer_start));
     }
 
+    if (!streams_normed) {
+      COOKILLM_RETURN_IF_ERROR(norm_streams(backend, normed, streams, model.head_mixer, config));
+    }
     TensorView q8;
     if (model.output.quantized()) {
       COOKILLM_ASSIGN_OR_RETURN(q8, allocate_q8(backend, scratch, n, config.hidden));
     }
     COOKILLM_RETURN_IF_ERROR(
-        mix(backend, scratch, x, q8, TensorView(), streams, model.head_mixer, config));
+        mix(backend, scratch, x, q8, TensorView(), normed, model.head_mixer, config));
     return linear(backend, scratch, logits, x, model.output, q8);
   }();
   // Work on the backend runs in order: the next user of this memory runs after this step.
