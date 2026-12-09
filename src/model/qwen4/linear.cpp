@@ -5,6 +5,8 @@
 #include "kernels/f32_linear.hpp"
 #include "kernels/ggml_matvec.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <span>
@@ -210,19 +212,52 @@ Result<TensorView> quantize(Backend& backend, DeviceArena& scratch, const Tensor
   return q8;
 }
 
+namespace {
+
+// The products take a few rows at a time, as many as a decode step has. A step of more rows (a
+// prompt run) is multiplied `most` rows at a time: product(views) gets the rows [at, at + count) of
+// each of `views`.
+template <std::size_t N, typename Product>
+Status by_rows(std::int64_t n, std::int64_t most, const std::array<TensorView, N>& views,
+               Product&& product) {
+  for (std::int64_t at = 0; at < n; at += most) {
+    const std::int64_t count = std::min(most, n - at);
+    std::array<TensorView, N> rows;
+    for (std::size_t i = 0; i < N; ++i) {
+      COOKILLM_ASSIGN_OR_RETURN(rows[i], views[i].narrow(0, at, count));
+    }
+    COOKILLM_RETURN_IF_ERROR(product(rows));
+  }
+  return Status::ok();
+}
+
+using Two = std::array<TensorView, 2>;
+using Three = std::array<TensorView, 3>;
+
+Status matvec(Backend& backend, const TensorView& out, const Matrix& matrix, const TensorView& q8) {
+  return by_rows(out.shape()[0], ggml_matvec_max_cols(matrix.type, matrix.cols), Two{out, q8},
+                 [&](const Two& rows) {
+                   return ggml_matvec(backend, rows[0], matrix.data, matrix.type, rows[1]);
+                 });
+}
+
+} // namespace
+
 Status linear(Backend& backend, DeviceArena& scratch, const TensorView& out, const TensorView& in,
               const Matrix& matrix, const TensorView& q8) {
   if (!matrix.quantized()) {
-    return f32_linear(backend, out, in, matrix.data);
+    return by_rows(out.shape()[0], kF32LinearMaxCols, Two{out, in}, [&](const Two& rows) {
+      return f32_linear(backend, rows[0], rows[1], matrix.data);
+    });
   }
   if (q8.rank() != 0) {
-    return ggml_matvec(backend, out, matrix.data, matrix.type, q8);
+    return matvec(backend, out, matrix, q8);
   }
   const DeviceArena::Mark before = scratch.mark();
   Result<TensorView> made = quantize(backend, scratch, in);
   Status status = made.status();
   if (status.is_ok()) {
-    status = ggml_matvec(backend, out, matrix.data, matrix.type, made.value());
+    status = matvec(backend, out, matrix, made.value());
   }
   // Work on the backend runs in order: the next user of this memory runs after the product.
   COOKILLM_RETURN_IF_ERROR(scratch.release_to(before));
@@ -231,7 +266,11 @@ Status linear(Backend& backend, DeviceArena& scratch, const TensorView& out, con
 
 Status expert_linear(Backend& backend, const TensorView& out, const TensorView& q8,
                      const TensorView& ids, const ExpertMatrices& experts) {
-  return ggml_matvec_experts(backend, out, experts.data, experts.type, q8, ids);
+  return by_rows(out.shape()[0], ggml_matvec_experts_max_tokens(experts.type), Three{out, q8, ids},
+                 [&](const Three& rows) {
+                   return ggml_matvec_experts(backend, rows[0], experts.data, experts.type, rows[1],
+                                              rows[2]);
+                 });
 }
 
 Status swiglu_linear(Backend& backend, DeviceArena& scratch, const TensorView& out,
@@ -244,7 +283,11 @@ Status swiglu_linear(Backend& backend, DeviceArena& scratch, const TensorView& o
       if (activations.rank() == 0) {
         COOKILLM_ASSIGN_OR_RETURN(activations, quantize(backend, scratch, in));
       }
-      return ggml_matvec_glu(backend, out, gate.data, up.data, gate.type, activations);
+      return by_rows(out.shape()[0], ggml_matvec_max_cols(gate.type, gate.cols),
+                     Two{out, activations}, [&](const Two& rows) {
+                       return ggml_matvec_glu(backend, rows[0], gate.data, up.data, gate.type,
+                                              rows[1]);
+                     });
     }
     TensorView up_out;
     COOKILLM_ASSIGN_OR_RETURN(up_out, allocate(backend, scratch, DType::kF32, out.shape()));
@@ -260,7 +303,11 @@ Status expert_swiglu_linear(Backend& backend, DeviceArena& scratch, const Tensor
                             const TensorView& q8, const TensorView& ids, const ExpertMatrices& gate,
                             const ExpertMatrices& up) {
   if (up.type == gate.type) {
-    return ggml_matvec_experts_glu(backend, out, gate.data, up.data, gate.type, q8, ids);
+    return by_rows(out.shape()[0], ggml_matvec_experts_max_tokens(gate.type), Three{out, q8, ids},
+                   [&](const Three& rows) {
+                     return ggml_matvec_experts_glu(backend, rows[0], gate.data, up.data, gate.type,
+                                                    rows[1], rows[2]);
+                   });
   }
   const DeviceArena::Mark before = scratch.mark();
   const Status status = [&]() -> Status {

@@ -30,7 +30,8 @@ Status ngram_gate(Backend& backend, const TensorView& gated, const TensorView& k
 //   conv[t, c] = sum_j weight[c, j] * x[c, t - (width - 1 - j) * dilation]
 //
 // where x is `in`, the inputs before t coming from the slot's history. The history keeps the
-// last (width - 1) * dilation inputs per channel, oldest first, and takes in[t] afterwards.
+// last (width - 1) * dilation inputs per channel, oldest first, and takes in[t] afterwards. Rows
+// are taken in order, so rows that share a slot (a sequence's consecutive tokens) see each other.
 //
 //   streams  F32 [n, channels], contiguous
 //   gated    F32 [n, channels], contiguous

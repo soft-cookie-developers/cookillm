@@ -17,6 +17,8 @@ struct Options {
   std::vector<std::int32_t> ids;
   int prompt_tokens = 0;
   int top = 64;
+  // Qwen4: tokens in one step, the prompt going to both sequences in runs of half as many.
+  int step_tokens = 8;
   apps::DeviceChoice device = apps::DeviceChoice::kCuda;
 };
 

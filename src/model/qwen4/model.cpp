@@ -189,7 +189,21 @@ Result<HostStep> prepare_step(std::span<const StepRow> rows, const Model& model,
                               const Cache& cache) {
   const Config& config = model.config;
   HostStep host;
-  for (const StepRow& row : rows) {
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    const StepRow& row = rows[i];
+    // A slot's rows form one run: adjacent, at consecutive positions. The stateful kernels take
+    // the rows in order and read a run's earlier rows from the step itself.
+    const bool continues = i > 0 && rows[i - 1].slot == row.slot;
+    if (continues && row.position != rows[i - 1].position + 1) {
+      return invalid("slot " + std::to_string(row.slot) + " has rows at positions " +
+                     std::to_string(rows[i - 1].position) + " and " + std::to_string(row.position) +
+                     " in a row");
+    }
+    for (std::size_t j = 0; !continues && j + 1 < i; ++j) {
+      if (rows[j].slot == row.slot) {
+        return invalid("slot " + std::to_string(row.slot) + " has rows apart from each other");
+      }
+    }
     if (row.slot < 0 || row.slot >= cache.slots) {
       return invalid("slot " + std::to_string(row.slot) + " is outside the cache");
     }

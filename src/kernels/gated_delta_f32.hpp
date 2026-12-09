@@ -1,8 +1,9 @@
 #pragma once
 
 // The two stateful steps of a Gated DeltaNet layer in decode, in float32, as ggml computes them
-// (ggml_ssm_conv and ggml_gated_delta_net): one new token per sequence, each sequence owning a
-// state slot. Two rows of one step must not share a slot.
+// (ggml_ssm_conv and ggml_gated_delta_net), each sequence owning a state slot. The rows of a step
+// are taken in order: rows that share a slot are that sequence's consecutive tokens, and each sees
+// the state the earlier ones left.
 
 #include "core/backend.hpp"
 #include "core/status.hpp"

@@ -43,6 +43,9 @@ public:
   // logits, [seqs.size(), vocab], row i for seqs[i].
   Result<std::vector<float>> step(std::span<const int> seqs, std::span<const std::int32_t> ids);
 
+  // The most tokens one step takes: one, as each step advances each sequence by one token.
+  int max_step_tokens() const { return 1; }
+
   // Feeds `prompt` to a new sequence one token per step, then samples up to max_new_tokens.
   // The sequence is removed before returning.
   Result<Generation> generate(std::span<const std::int32_t> prompt, const GenerateOptions& options);

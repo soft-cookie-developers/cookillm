@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <span>
@@ -33,8 +34,8 @@ struct Generation {
   int decode_steps = 0;
 };
 
-// Feeds `prompt` to a new sequence of `session` one token per step, then samples up to
-// max_new_tokens. The sequence is removed before returning.
+// Feeds `prompt` to a new sequence of `session` in runs of session.max_step_tokens(), then samples
+// up to max_new_tokens. The sequence is removed before returning.
 template <typename Session>
 Result<Generation> generate_in(Session& session, std::span<const std::int32_t> prompt,
                                const GenerateOptions& options) {
@@ -55,9 +56,18 @@ Result<Generation> generate_in(Session& session, std::span<const std::int32_t> p
   const Status status = [&]() -> Status {
     auto start = std::chrono::steady_clock::now();
     std::vector<float> logits;
-    for (const std::int32_t id : prompt) {
-      COOKILLM_ASSIGN_OR_RETURN(logits, session.step(seqs, std::span<const std::int32_t>(&id, 1)));
+    const auto run = static_cast<std::size_t>(session.max_step_tokens());
+    std::size_t last_run = 0;
+    for (std::size_t at = 0; at < prompt.size(); at += run) {
+      const std::span<const std::int32_t> ids =
+          prompt.subspan(at, std::min(run, prompt.size() - at));
+      const std::vector<int> run_seqs(ids.size(), seq);
+      COOKILLM_ASSIGN_OR_RETURN(logits, session.step(run_seqs, ids));
+      last_run = ids.size();
     }
+    // The logits of the prompt's last token, which the first sampled token follows.
+    const std::size_t vocab = logits.size() / last_run;
+    logits.erase(logits.begin(), logits.end() - static_cast<std::ptrdiff_t>(vocab));
     generation.prompt_seconds = seconds_since(start);
     start = std::chrono::steady_clock::now();
     while (static_cast<int>(generation.tokens.size()) < options.max_new_tokens) {

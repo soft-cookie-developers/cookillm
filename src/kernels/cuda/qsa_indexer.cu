@@ -48,12 +48,19 @@ __global__ void qsa_write_keys_kernel(__half* cache, const float* keys, std::int
   if ((pos + 1) % ratio != 0) {
     return;
   }
-  // Each thread reads back the raw values it wrote itself, and the older members' values.
+  // A member written by an earlier step is read from the cache. One this launch writes (this
+  // token, or an earlier row of the same run) is read from `keys`, rounded as the cache holds it:
+  // its block may not have stored it yet.
   const std::int32_t first = pos - ratio + 1;
   for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-    float sum = __half2float(cache_row(cache, slot, first, 0, capacity, dim)[i]);
-    for (int m = 1; m < ratio; ++m) {
-      sum = sum + __half2float(cache_row(cache, slot, first + m, 0, capacity, dim)[i]);
+    float sum = 0.0f;
+    for (int m = 0; m < ratio; ++m) {
+      const std::int32_t p = first + m;
+      const std::int64_t r = t - (pos - p);
+      const bool in_launch = r >= 0 && slots[r] == slot && positions[r] == p;
+      const float value = in_launch ? __half2float(__float2half_rn(keys[r * key_stride + i]))
+                                    : __half2float(cache_row(cache, slot, p, 0, capacity, dim)[i]);
+      sum = m == 0 ? value : sum + value;
     }
     pooled[i] = sum * (1.0f / static_cast<float>(ratio));
   }

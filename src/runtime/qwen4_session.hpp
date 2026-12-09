@@ -1,7 +1,8 @@
 #pragma once
 
 // Running a loaded Qwen4 model over sequences: each holds a cache slot, its position and the tokens
-// it has taken, which the n-gram block hashes. A prompt is fed as one decode step per token.
+// it has taken, which the n-gram block hashes. A step takes up to max_step_tokens tokens, any
+// number of them from one sequence, so a prompt is fed in runs of that many.
 //
 // The step's inputs and logits live in memory of their own, at the same addresses every step, and
 // the scratch starts empty, so the device work of a step with n sequences is the same work each
@@ -24,8 +25,9 @@
 namespace cookillm {
 
 struct Qwen4Limits {
-  int max_seqs = 1;      // sequences at once, each with its own cache slot
-  int max_tokens = 2048; // tokens per sequence, prompt included
+  int max_seqs = 1;        // sequences at once, each with its own cache slot
+  int max_tokens = 2048;   // tokens per sequence, prompt included
+  int max_step_tokens = 8; // tokens in one step, across its sequences; at least max_seqs
 };
 
 class Qwen4Session {
@@ -41,11 +43,16 @@ public:
   Result<int> add_sequence();
   Status remove_sequence(int seq);
 
-  // One decode step: each of `seqs` appends the matching token of `ids`. Returns the float32
-  // logits, [seqs.size(), vocab], row i for seqs[i]. A sequence may appear once per step.
+  // One step: each entry of `seqs` appends the matching token of `ids` to that sequence. Returns
+  // the float32 logits, [seqs.size(), vocab], row i for entry i. A sequence's entries are adjacent,
+  // so that several of them form a run of its next tokens, in order.
   Result<std::vector<float>> step(std::span<const int> seqs, std::span<const std::int32_t> ids);
 
-  // Feeds `prompt` to a new sequence one token per step, then samples up to max_new_tokens.
+  // The most tokens one step takes.
+  int max_step_tokens() const { return limits_.max_step_tokens; }
+
+  // Feeds `prompt` to a new sequence in runs of max_step_tokens, then samples up to
+  // max_new_tokens.
   // The sequence is removed before returning.
   Result<Generation> generate(std::span<const std::int32_t> prompt,
                               const GenerateOptions& options) {
@@ -78,8 +85,8 @@ private:
   DeviceArena io_arena_; // inputs_ and logits_
   DeviceArena scratch_;
   qwen4::Cache cache_;
-  qwen4::StepInputs inputs_;                                      // max_seqs rows
-  TensorView logits_;                                             // F32 [max_seqs, vocab]
+  qwen4::StepInputs inputs_;                                      // max_step_tokens rows
+  TensorView logits_;                                             // F32 [max_step_tokens, vocab]
   std::map<std::int64_t, std::unique_ptr<Recording>> recordings_; // by rows in the step
   std::vector<Sequence> sequences_;
 };

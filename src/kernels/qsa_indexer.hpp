@@ -34,7 +34,8 @@ inline constexpr std::int64_t kQsaIndexerDim = 128;
 // with `norm` (F32 [1, dim]) and eps, then rope_neox_f32 over rotary_dim values with `base` at the
 // block's first position, and stores the result, rounded to f16, as the block's pooled key.
 //
-// The block's other positions must hold their raw keys already: one token per slot per call.
+// The block's earlier positions hold their raw keys from earlier calls, or are rows of this call:
+// rows that share a slot are adjacent, in order of consecutive positions.
 Status qsa_write_keys(Backend& backend, const TensorView& cache, const TensorView& keys,
                       const TensorView& slots, const TensorView& positions, const TensorView& norm,
                       float eps, int ratio, std::int64_t rotary_dim, float base);
