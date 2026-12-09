@@ -22,4 +22,9 @@ Status attention_prefill_f16kv(CudaBackend& backend, const TensorView& out, cons
                                const TensorView& slots, const TensorView& selected,
                                const TensorView& counts, float scale, const TensorView& workspace);
 
+Status attention_prefill_q4kv(CudaBackend& backend, const TensorView& out, const TensorView& q,
+                              const TensorView& k_cache, const TensorView& v_cache,
+                              const TensorView& slots, const TensorView& selected,
+                              const TensorView& counts, float scale, const TensorView& workspace);
+
 } // namespace cookillm::cuda

@@ -1,7 +1,7 @@
 #pragma once
 
-// Attention for a run of one sequence's tokens over that sequence's F16 cache, each token reading
-// only the cells qsa_select chose for it, on tensor cores.
+// Attention for a run of one sequence's tokens over that sequence's F16 or q4_0 cache, each token
+// reading only the cells qsa_select chose for it, on tensor cores.
 //
 // The run is cut into tiles of kAttentionPrefillTileTokens consecutive tokens. A first kernel
 // merges the tile's lists into one ordered list of the cells any of its tokens chose, each with a
@@ -56,5 +56,13 @@ Status attention_prefill_f16kv(Backend& backend, const TensorView& out, const Te
                                const TensorView& k_cache, const TensorView& v_cache,
                                const TensorView& slots, const TensorView& selected,
                                const TensorView& counts, float scale, const TensorView& workspace);
+
+// attention_prefill_f16kv over q4_0 caches (kernels/kv_q4_0.hpp), U8 [slots, capacity, kv_heads,
+// q4_0_bytes(dim)], with the same arguments and workspace. The gather dequantizes only the listed
+// cells, to float16. q is turned as the keys are, and out comes out turned as the values are.
+Status attention_prefill_q4kv(Backend& backend, const TensorView& out, const TensorView& q,
+                              const TensorView& k_cache, const TensorView& v_cache,
+                              const TensorView& slots, const TensorView& selected,
+                              const TensorView& counts, float scale, const TensorView& workspace);
 
 } // namespace cookillm
