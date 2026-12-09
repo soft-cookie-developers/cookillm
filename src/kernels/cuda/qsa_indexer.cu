@@ -5,9 +5,11 @@
 #include "kernels/cuda/rms_norm_row.cuh"
 #include "kernels/cuda/rope_neox.cuh"
 #include "kernels/q4_0.hpp"
+#include "kernels/qsa_indexer.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
 #include <string>
 
@@ -361,105 +363,270 @@ __global__ void qsa_score_kernel(const float* q, Keys cache, const std::int32_t*
   }
 }
 
-// One block per token. With at most `budget` complete blocks the row reads every position;
-// otherwise a radix select over the scores qsa_score_kernel left (non-negative floats order as
-// their bits do) finds the budget-th largest score, and the blocks above it, then the
-// lowest-numbered blocks at it, are written in block order, then the tail.
-__global__ void qsa_select_kernel(std::int32_t* selected, std::int32_t* counts,
-                                  const std::int32_t* slots, const std::int32_t* positions,
-                                  std::int64_t slot_count, std::int64_t capacity, int ratio,
-                                  int budget, int width, const float* workspace) {
-  __shared__ int histogram[256];
-  __shared__ unsigned cut_bits;
-  __shared__ int cut_needed;
+// The pick of a row's budget blocks from the scores qsa_score_kernel left, split across the
+// row's chunks of kQsaSelectChunk scores so many CUDA blocks share a row: grid
+// (chunks / span, n), each CUDA block taking `span` consecutive chunks.
+//
+// A radix select, eight bits at a time from the top (non-negative floats order as their bits
+// do), finds the budget-th largest score, the cut. Each of four passes adds every chunk's
+// histogram of the scores that match the prefix found so far into the row's histogram for that
+// pass; the next pass, and the counting and writing launches, rebuild the prefix from those
+// histograms. Then each chunk counts its scores above the cut and at it, and each chunk writes
+// its blocks above the cut and its share of the lowest-numbered blocks at it, in block order,
+// after those of the chunks before it. The tail of the row follows the budget's blocks.
+//
+// A row with at most `budget` complete blocks reads every position, and a row outside the cache
+// reads none; the writing launch's block holding chunk 0 writes both.
+
+// The rows the pick splits: those with more complete blocks than the budget.
+__device__ inline int picked_blocks(const std::int32_t* slots, const std::int32_t* positions,
+                                    std::int64_t t, std::int64_t slot_count, std::int64_t capacity,
+                                    int ratio, int budget) {
+  const std::int32_t pos = positions[t];
+  if (!valid_row(slots[t], pos, slot_count, capacity)) {
+    return 0;
+  }
+  const int blocks = (pos + 1) / ratio;
+  return blocks > budget ? blocks : 0;
+}
+
+struct Cut {
+  unsigned prefix; // the bits found so far
+  unsigned mask;   // which bits those are
+  int needed;      // how many blocks at or below the prefix are still to be taken
+};
+
+// The cut after `passes` passes of the row's histograms, rebuilt by the whole block: in each pass
+// thread i holds bin 255 - i, a scan counts the blocks in the bins above it, and the thread whose
+// bin holds the needed-th block extends the prefix. As a walk down the bins from the top, without
+// its serial chain of global reads.
+__device__ inline Cut shared_cut(const unsigned* histograms, int passes, int budget) {
+  __shared__ Cut cut;
   __shared__ typename BlockScan::TempStorage scan;
-  const std::int64_t t = blockIdx.x;
+  if (threadIdx.x == 0) {
+    cut = Cut{0u, 0u, budget};
+  }
+  __syncthreads();
+  const int bin = 255 - static_cast<int>(threadIdx.x);
+  for (int p = 0; p < passes; ++p) {
+    const int count = static_cast<int>(histograms[p * 256 + bin]);
+    int above = 0;
+    BlockScan(scan).ExclusiveSum(count, above);
+    const int needed = cut.needed;
+    __syncthreads();
+    if (above < needed && above + count >= needed) {
+      const int shift = 24 - 8 * p;
+      cut.prefix |= static_cast<unsigned>(bin) << shift;
+      cut.mask |= 255u << shift;
+      cut.needed = needed - above;
+    }
+    __syncthreads();
+  }
+  return cut;
+}
+
+static_assert(kSelectThreads == 256, "shared_cut gives each thread one radix bin");
+// The pick's CUDA blocks to aim for, about twelve per SM of an RTX 3090, and the most chunks one
+// block takes.
+constexpr std::int64_t kPickBlocks = 1024;
+constexpr std::int64_t kMaxSpan = 16;
+constexpr int kPerThread = static_cast<int>(kQsaSelectChunk) / kSelectThreads;
+static_assert(kPerThread * kSelectThreads == kQsaSelectChunk);
+
+// Pass `pass` of the radix select over the block's chunks: their histogram of the matching
+// scores' next 8 bits, added into the row's. Lanes with the same bin add once, by their lowest
+// lane.
+__global__ void qsa_pick_histogram_kernel(const float* scores, unsigned* histograms,
+                                          const std::int32_t* slots, const std::int32_t* positions,
+                                          std::int64_t slot_count, std::int64_t capacity, int ratio,
+                                          int budget, int span, int pass) {
+  __shared__ unsigned histogram[256];
+  const std::int64_t t = blockIdx.y;
+  const int blocks = picked_blocks(slots, positions, t, slot_count, capacity, ratio, budget);
+  const int begin = static_cast<int>(blockIdx.x) * span * static_cast<int>(kQsaSelectChunk);
+  if (begin >= blocks) {
+    return;
+  }
+  const int end = min(blocks, begin + span * static_cast<int>(kQsaSelectChunk));
+  const float* row_scores = scores + t * (capacity / ratio);
+  unsigned* row_histograms = histograms + t * kQsaSelectHistogramWords;
+  const Cut cut = shared_cut(row_histograms, pass, budget);
+  histogram[threadIdx.x] = 0;
+  __syncthreads();
+  const int shift = 24 - 8 * pass;
+  const int lane = threadIdx.x % kLanes;
+  for (int base = begin; base < end; base += kSelectThreads) {
+    const int b = base + static_cast<int>(threadIdx.x);
+    unsigned bin = 256; // none
+    if (b < end) {
+      const unsigned bits = __float_as_uint(row_scores[b]);
+      if ((bits & cut.mask) == cut.prefix) {
+        bin = (bits >> shift) & 255u;
+      }
+    }
+    const unsigned peers = __match_any_sync(kFullMask, bin);
+    if (bin < 256 && lane == __ffs(peers) - 1) {
+      atomicAdd(&histogram[bin], static_cast<unsigned>(__popc(peers)));
+    }
+  }
+  __syncthreads();
+  if (histogram[threadIdx.x] != 0) {
+    atomicAdd(&row_histograms[pass * 256 + threadIdx.x], histogram[threadIdx.x]);
+  }
+}
+
+// Thread i's scores in a chunk are those at chunk positions kPerThread * i to
+// kPerThread * i + kPerThread - 1, so the threads' runs are in block order.
+__device__ inline void chunk_run(const float* row_scores, int begin, int blocks, unsigned* bits,
+                                 bool* in) {
+  for (int k = 0; k < kPerThread; ++k) {
+    const int b = begin + static_cast<int>(threadIdx.x) * kPerThread + k;
+    in[k] = b < blocks;
+    bits[k] = in[k] ? __float_as_uint(row_scores[b]) : 0u;
+  }
+}
+
+// For each of the block's chunks, how many of its scores are above the cut and how many at it.
+__global__ void qsa_pick_count_kernel(const float* scores, const unsigned* histograms,
+                                      unsigned* chunk_counts, const std::int32_t* slots,
+                                      const std::int32_t* positions, std::int64_t slot_count,
+                                      std::int64_t capacity, int ratio, int budget, int span) {
+  using BlockReduce = cub::BlockReduce<int, kSelectThreads>;
+  __shared__ typename BlockReduce::TempStorage reduce;
+  const std::int64_t t = blockIdx.y;
+  const int blocks = picked_blocks(slots, positions, t, slot_count, capacity, ratio, budget);
+  const int first = static_cast<int>(blockIdx.x) * span;
+  if (first * static_cast<int>(kQsaSelectChunk) >= blocks) {
+    return;
+  }
+  const Cut cut = shared_cut(histograms + t * kQsaSelectHistogramWords, 4, budget);
+  const float* row_scores = scores + t * (capacity / ratio);
+  unsigned* row_counts = chunk_counts + t * qsa_select_chunks(capacity, ratio) * 2;
+  for (int c = first; c < first + span && c * static_cast<int>(kQsaSelectChunk) < blocks; ++c) {
+    unsigned bits[kPerThread];
+    bool in[kPerThread];
+    chunk_run(row_scores, c * static_cast<int>(kQsaSelectChunk), blocks, bits, in);
+    int above = 0;
+    int at = 0;
+    for (int k = 0; k < kPerThread; ++k) {
+      above += in[k] && bits[k] > cut.prefix ? 1 : 0;
+      at += in[k] && bits[k] == cut.prefix ? 1 : 0;
+    }
+    above = BlockReduce(reduce).Sum(above);
+    __syncthreads();
+    at = BlockReduce(reduce).Sum(at);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      row_counts[c * 2] = static_cast<unsigned>(above);
+      row_counts[c * 2 + 1] = static_cast<unsigned>(at);
+    }
+  }
+}
+
+// For each of the block's chunks, its taken blocks at the offset the chunks before it leave: all
+// of them above the cut, and the ties at it while fewer than `needed` have been taken in block
+// order. The block holding chunk 0 also writes the row's tail and count, and whole rows that
+// read every position or none.
+__global__ void qsa_pick_write_kernel(std::int32_t* selected, std::int32_t* counts,
+                                      const float* scores, const unsigned* histograms,
+                                      const unsigned* chunk_counts, const std::int32_t* slots,
+                                      const std::int32_t* positions, std::int64_t slot_count,
+                                      std::int64_t capacity, int ratio, int budget, int width,
+                                      int span) {
+  using BlockReduce = cub::BlockReduce<int, kSelectThreads>;
+  __shared__ typename BlockReduce::TempStorage reduce;
+  __shared__ typename BlockScan::TempStorage scan;
+  __shared__ int before[2]; // blocks above the cut and ties in the chunks before this block's
+  const std::int64_t t = blockIdx.y;
   const std::int32_t slot = slots[t];
   const std::int32_t pos = positions[t];
   std::int32_t* row = selected + t * width;
+  const int first = static_cast<int>(blockIdx.x) * span;
   if (!valid_row(slot, pos, slot_count, capacity)) {
-    if (threadIdx.x == 0) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
       counts[t] = 0;
     }
     return;
   }
   const int blocks = (pos + 1) / ratio;
   if (blocks <= budget) {
-    for (int p = threadIdx.x; p <= pos; p += blockDim.x) {
-      row[p] = p;
-    }
-    if (threadIdx.x == 0) {
-      counts[t] = pos + 1;
+    if (blockIdx.x == 0) {
+      for (int p = threadIdx.x; p <= pos; p += blockDim.x) {
+        row[p] = p;
+      }
+      if (threadIdx.x == 0) {
+        counts[t] = pos + 1;
+      }
     }
     return;
   }
-
-  const float* scores = workspace + t * (capacity / ratio);
-
-  // Radix select, eight bits at a time from the top: `needed` counts how many blocks at or below
-  // the prefix found so far are still to be taken.
-  unsigned prefix = 0;
-  unsigned mask = 0;
-  int needed = budget;
-  for (int shift = 24; shift >= 0; shift -= 8) {
-    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
-      histogram[i] = 0;
+  if (first * static_cast<int>(kQsaSelectChunk) >= blocks) {
+    return;
+  }
+  if (blockIdx.x == 0) {
+    const int tail_start = blocks * ratio;
+    for (int p = tail_start + threadIdx.x; p <= pos; p += blockDim.x) {
+      row[budget * ratio + (p - tail_start)] = p;
     }
-    __syncthreads();
-    for (int b = threadIdx.x; b < blocks; b += blockDim.x) {
-      const unsigned bits = __float_as_uint(scores[b]);
-      if ((bits & mask) == prefix) {
-        atomicAdd(&histogram[(bits >> shift) & 255u], 1);
-      }
-    }
-    __syncthreads();
     if (threadIdx.x == 0) {
-      int bin = 255;
-      while (histogram[bin] < needed) {
-        needed -= histogram[bin];
-        --bin;
-      }
-      cut_bits = prefix | (static_cast<unsigned>(bin) << shift);
-      cut_needed = needed;
+      counts[t] = budget * ratio + (pos + 1 - tail_start);
     }
-    __syncthreads();
-    prefix = cut_bits;
-    needed = cut_needed;
-    mask |= 255u << shift;
-    __syncthreads();
   }
-
-  // The blocks above the cut, and the first `needed` at it, in block order.
-  int written = 0;
-  int ties_seen = 0;
-  for (int base = 0; base < blocks; base += blockDim.x) {
-    const int b = base + threadIdx.x;
-    const unsigned bits = b < blocks ? __float_as_uint(scores[b]) : 0u;
-    const bool above = b < blocks && bits > prefix;
-    const bool at = b < blocks && bits == prefix;
-    int tie_rank = 0;
-    int ties_here = 0;
-    BlockScan(scan).ExclusiveSum(at ? 1 : 0, tie_rank, ties_here);
-    __syncthreads();
-    const bool take = above || (at && ties_seen + tie_rank < needed);
-    int slot_out = 0;
-    int taken = 0;
-    BlockScan(scan).ExclusiveSum(take ? 1 : 0, slot_out, taken);
-    __syncthreads();
-    if (take) {
-      for (int m = 0; m < ratio; ++m) {
-        row[(written + slot_out) * ratio + m] = b * ratio + m;
-      }
-    }
-    written += taken;
-    ties_seen += ties_here;
+  const Cut cut = shared_cut(histograms + t * kQsaSelectHistogramWords, 4, budget);
+  const unsigned* row_counts = chunk_counts + t * qsa_select_chunks(capacity, ratio) * 2;
+  int above_before = 0;
+  int ties_before = 0;
+  for (int c = threadIdx.x; c < first; c += blockDim.x) {
+    above_before += static_cast<int>(row_counts[c * 2]);
+    ties_before += static_cast<int>(row_counts[c * 2 + 1]);
   }
-  const int tail_start = blocks * ratio;
-  for (int p = tail_start + threadIdx.x; p <= pos; p += blockDim.x) {
-    row[written * ratio + (p - tail_start)] = p;
-  }
+  above_before = BlockReduce(reduce).Sum(above_before);
+  __syncthreads();
+  ties_before = BlockReduce(reduce).Sum(ties_before);
   if (threadIdx.x == 0) {
-    counts[t] = written * ratio + (pos + 1 - tail_start);
+    before[0] = above_before;
+    before[1] = ties_before;
+  }
+  __syncthreads();
+  above_before = before[0];
+  ties_before = before[1];
+
+  const float* row_scores = scores + t * (capacity / ratio);
+  for (int c = first; c < first + span && c * static_cast<int>(kQsaSelectChunk) < blocks; ++c) {
+    const int begin = c * static_cast<int>(kQsaSelectChunk);
+    unsigned bits[kPerThread];
+    bool in[kPerThread];
+    chunk_run(row_scores, begin, blocks, bits, in);
+    int ties_here = 0;
+    for (int k = 0; k < kPerThread; ++k) {
+      ties_here += in[k] && bits[k] == cut.prefix ? 1 : 0;
+    }
+    int tie_rank = 0;
+    BlockScan(scan).ExclusiveSum(ties_here, tie_rank);
+    __syncthreads();
+    bool take[kPerThread];
+    int taken = 0;
+    for (int k = 0; k < kPerThread; ++k) {
+      const bool at = in[k] && bits[k] == cut.prefix;
+      take[k] = (in[k] && bits[k] > cut.prefix) || (at && ties_before + tie_rank < cut.needed);
+      tie_rank += at ? 1 : 0;
+      taken += take[k] ? 1 : 0;
+    }
+    int out = 0;
+    BlockScan(scan).ExclusiveSum(taken, out);
+    __syncthreads();
+    out += above_before + min(ties_before, cut.needed);
+    for (int k = 0; k < kPerThread; ++k) {
+      if (take[k]) {
+        const int b = begin + static_cast<int>(threadIdx.x) * kPerThread + k;
+        for (int m = 0; m < ratio; ++m) {
+          row[out * ratio + m] = b * ratio + m;
+        }
+        ++out;
+      }
+    }
+    above_before += static_cast<int>(row_counts[c * 2]);
+    ties_before += static_cast<int>(row_counts[c * 2 + 1]);
   }
 }
 
@@ -546,11 +713,39 @@ Status qsa_select(CudaBackend& backend, const TensorView& selected, const Tensor
   COOKILLM_RETURN_IF_ERROR(cache.dtype() == DType::kU8
                                ? score(Q4Keys{static_cast<const std::uint8_t*>(cache.data())})
                                : score(F16Keys{static_cast<const __half*>(cache.data())}));
-  qsa_select_kernel<<<static_cast<unsigned>(n), kSelectThreads, 0, backend.stream()>>>(
+  // The pick, over a grid of the row's chunks: four radix passes, then counts, then the writes.
+  const std::int64_t row_scores = capacity / ratio;
+  const std::int64_t chunks = qsa_select_chunks(capacity, ratio);
+  auto* scores = static_cast<float*>(workspace.data());
+  auto* histograms = reinterpret_cast<unsigned*>(scores + n * row_scores);
+  unsigned* chunk_counts = histograms + n * kQsaSelectHistogramWords;
+  const auto* slot_ids = static_cast<const std::int32_t*>(slots.data());
+  const auto* pos = static_cast<const std::int32_t*>(positions.data());
+  const std::int64_t slot_count = cache.shape()[0];
+  // Chunks per CUDA block: one while the rows' chunks fill the device a few times over, then
+  // more, so many rows do not pay a block's fixed costs per chunk.
+  const std::int64_t span = std::clamp<std::int64_t>(n * chunks / kPickBlocks, 1, kMaxSpan);
+  const dim3 grid(static_cast<unsigned>(std::max<std::int64_t>((chunks + span - 1) / span, 1)),
+                  static_cast<unsigned>(n));
+  const int span_arg = static_cast<int>(span);
+  if (row_scores > budget) {
+    COOKILLM_CUDA_RETURN_IF_ERROR(cudaMemsetAsync(
+        histograms, 0, static_cast<std::size_t>(n * kQsaSelectHistogramWords) * sizeof(unsigned),
+        backend.stream()));
+    for (int pass = 0; pass < 4; ++pass) {
+      qsa_pick_histogram_kernel<<<grid, kSelectThreads, 0, backend.stream()>>>(
+          scores, histograms, slot_ids, pos, slot_count, capacity, ratio, budget, span_arg, pass);
+      COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
+    }
+    qsa_pick_count_kernel<<<grid, kSelectThreads, 0, backend.stream()>>>(
+        scores, histograms, chunk_counts, slot_ids, pos, slot_count, capacity, ratio, budget,
+        span_arg);
+    COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
+  }
+  qsa_pick_write_kernel<<<grid, kSelectThreads, 0, backend.stream()>>>(
       static_cast<std::int32_t*>(selected.data()), static_cast<std::int32_t*>(counts.data()),
-      static_cast<const std::int32_t*>(slots.data()),
-      static_cast<const std::int32_t*>(positions.data()), cache.shape()[0], capacity, ratio, budget,
-      static_cast<int>(selected.shape()[1]), static_cast<const float*>(workspace.data()));
+      scores, histograms, chunk_counts, slot_ids, pos, slot_count, capacity, ratio, budget,
+      static_cast<int>(selected.shape()[1]), span_arg);
   COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
   return Status::ok();
 }
