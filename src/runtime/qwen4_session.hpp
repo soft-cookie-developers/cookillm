@@ -5,9 +5,9 @@
 // number of them from one sequence, so a prompt is fed in runs of that many.
 //
 // The step's inputs and logits live in memory of their own, at the same addresses every step, and
-// the scratch starts empty, so the device work of a step with n sequences is the same work each
-// time. Where the backend can record, it is recorded on the first step of each n and replayed
-// after that.
+// the scratch starts empty, so the device work of a step depends only on its number of rows and its
+// long runs (which shape the launches). Where the backend can record, a step is recorded the first
+// time that shape is seen, and replayed after that.
 
 #include "core/backend.hpp"
 #include "core/device_arena.hpp"
@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace cookillm {
@@ -86,9 +87,11 @@ private:
   DeviceArena io_arena_; // inputs_ and logits_
   DeviceArena scratch_;
   qwen4::Cache cache_;
-  qwen4::StepInputs inputs_;                                      // max_step_tokens rows
-  TensorView logits_;                                             // F32 [max_step_tokens, vocab]
-  std::map<std::int64_t, std::unique_ptr<Recording>> recordings_; // by rows in the step
+  qwen4::StepInputs inputs_; // max_step_tokens rows
+  TensorView logits_;        // F32 [max_step_tokens, vocab]
+  // By the shape of the step's launches: its rows and its long runs.
+  std::map<std::pair<std::int64_t, std::vector<qwen4::Run>>, std::unique_ptr<Recording>>
+      recordings_;
   std::vector<Sequence> sequences_;
 };
 

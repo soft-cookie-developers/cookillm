@@ -165,7 +165,7 @@ Result<std::vector<float>> Qwen4Session::step(std::span<const int> seqs,
   TensorView out;
   COOKILLM_ASSIGN_OR_RETURN(out, logits_for(n));
   const auto enqueue = [&]() -> Status {
-    return qwen4::enqueue_step(*backend_, scratch_, out, inputs, *model_, cache_);
+    return qwen4::enqueue_step(*backend_, scratch_, out, inputs, host.long_runs, *model_, cache_);
   };
   std::vector<float> logits(static_cast<std::size_t>(n * model_->vocab()));
   const Status status = [&]() -> Status {
@@ -173,7 +173,7 @@ Result<std::vector<float>> Qwen4Session::step(std::span<const int> seqs,
     if (!backend_->can_record()) {
       COOKILLM_RETURN_IF_ERROR(enqueue());
     } else {
-      std::unique_ptr<Recording>& recording = recordings_[n];
+      std::unique_ptr<Recording>& recording = recordings_[{n, host.long_runs}];
       if (recording == nullptr) {
         COOKILLM_ASSIGN_OR_RETURN(recording, backend_->record(enqueue));
       }

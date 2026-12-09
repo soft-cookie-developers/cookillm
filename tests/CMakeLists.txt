@@ -28,7 +28,8 @@ add_library(cookillm_test_support STATIC
   support/kernel_refs.cpp
   support/mmvq_refs.cpp
   support/mmq_refs.cpp
-  support/f32_refs.cpp)
+  support/f32_refs.cpp
+  support/gdn_refs.cpp)
 target_include_directories(cookillm_test_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(cookillm_test_support
   PRIVATE COOKILLM_HOST_ENV_PATH="${PROJECT_SOURCE_DIR}/host.env")
@@ -77,6 +78,7 @@ add_executable(cookillm_kernel_tests
   kernels/qsa_indexer_test.cpp
   kernels/qwen4_kernels_test.cpp
   model/qwen4_linear_test.cpp
+  model/qwen4_step_test.cpp
   model/weights_test.cpp
   io/gguf_writer.cpp
   io/safetensors_writer.cpp)
@@ -127,6 +129,7 @@ if(COOKILLM_GPU_TESTS)
     gpu/ggml_matvec_gpu_test.cpp
     gpu/ggml_matmul_gpu_test.cpp
     gpu/f32_matmul_gpu_test.cpp
+    gpu/gated_delta_chunked_gpu_test.cpp
     gpu/layer_ops_gpu_test.cpp
     gpu/full_attention_gpu_test.cpp
     gpu/gated_deltanet_gpu_test.cpp

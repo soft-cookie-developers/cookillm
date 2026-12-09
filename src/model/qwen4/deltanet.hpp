@@ -1,7 +1,7 @@
 #pragma once
 
-// A Gated DeltaNet (linear attention) block of Qwen4 in decode, as llama.cpp's qwen4exp graph
-// computes it:
+// A Gated DeltaNet (linear attention) block of Qwen4 over a step's rows, as llama.cpp's qwen4exp
+// graph computes it:
 //
 //   qkv, z   = attn_qkv_gate(x)                      one product, qkv rows then z rows
 //   beta, a  = ssm_beta_alpha(x)                     beta rows then alpha rows
@@ -23,13 +23,14 @@
 namespace cookillm::qwen4 {
 
 struct DeltaNet {
-  Matrix qkvz;        // hidden to conv channels + value width
-  Matrix beta_alpha;  // hidden to 2 * value heads
-  TensorView conv;    // F32 [conv channels, conv kernel]
-  TensorView dt_bias; // F32 [value heads]
-  TensorView a;       // F32 [value heads], -exp(A_log)
-  TensorView norm;    // F32 [delta head dim]
-  Matrix out;         // value width to hidden
+  Matrix qkvz;          // hidden to conv channels + value width
+  Matrix beta_alpha;    // hidden to 2 * value heads
+  TensorView conv;      // F32 [conv channels, conv kernel]
+  TensorView dt_bias;   // F32 [value heads]
+  TensorView a;         // F32 [value heads], -exp(A_log)
+  TensorView norm;      // F32 [delta head dim]
+  Matrix out;           // value width to hidden
+  bool chunked = false; // the backend runs llama.cpp's chunked rule for these heads
 };
 
 // Per sequence slot: the convolution history and the recurrent state.
@@ -48,7 +49,13 @@ Result<DeltaNetState> create_deltanet_state(Backend& backend, DeviceArena& arena
 // Bytes create_deltanet_state takes from its arena, alignment included.
 std::size_t deltanet_state_bytes(const Config& config, std::int64_t slots);
 
-// out (F32 [n, hidden]) = the block applied to x (F32 [n, hidden]); `q8` is x's q8_1 form.
+// Bytes of scratch deltanet_decode takes for a step of n rows beyond its per-row tensors: the
+// chunked rule's workspace for a run as long as the step.
+std::size_t deltanet_workspace_bytes(const Config& config, std::int64_t n);
+
+// out (F32 [n, hidden]) = the block applied to x (F32 [n, hidden]); `q8` is x's q8_1 form. The
+// step's long runs take the chunked rule where layer.chunked, its other rows the rule token by
+// token.
 Status deltanet_decode(Backend& backend, DeviceArena& scratch, const TensorView& out,
                        const TensorView& x, const TensorView& q8, const DeltaNet& layer,
                        const DeltaNetState& state, const Step& step, const Config& config);

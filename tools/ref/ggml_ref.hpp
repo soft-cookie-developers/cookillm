@@ -1,7 +1,7 @@
 #pragma once
 
 // Helpers shared by the programs that write references from llama.cpp's own CUDA kernels
-// (mmvq_llamacpp.cpp, mmq_llamacpp.cpp): the checkpoint's tensors, activations, running a ggml
+// (the *_llamacpp.cpp programs here): the checkpoint's tensors, activations, running a ggml
 // graph and writing .npy files. Each program reports a failure through its own fail().
 
 #include "ggml-alloc.h"
