@@ -16,6 +16,7 @@ Status write_kv_f16(CudaBackend& backend, const TensorView& k_cache, const Tenso
 
 Status attention_decode_f16kv(CudaBackend& backend, const TensorView& out, const TensorView& q,
                               const TensorView& k_cache, const TensorView& v_cache,
-                              const TensorView& slots, const TensorView& positions, float scale);
+                              const TensorView& slots, const TensorView& positions, float scale,
+                              const TensorView& workspace);
 
 } // namespace cookillm::cuda

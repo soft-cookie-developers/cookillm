@@ -9,6 +9,7 @@
 #include "kernels/cuda/attention_f16kv.hpp"
 #endif
 
+#include <cstdint>
 #include <string>
 
 namespace cookillm {
@@ -65,9 +66,15 @@ Status write_kv_f16(Backend& backend, const TensorView& k_cache, const TensorVie
   return unsupported(kName, backend);
 }
 
+std::int64_t attention_decode_workspace_bytes(std::int64_t n, std::int64_t heads,
+                                              std::int64_t head_dim) {
+  return n * heads * kAttentionSplits * (head_dim + 2) * static_cast<std::int64_t>(sizeof(float));
+}
+
 Status attention_decode_f16kv(Backend& backend, const TensorView& out, const TensorView& q,
                               const TensorView& k_cache, const TensorView& v_cache,
-                              const TensorView& slots, const TensorView& positions, float scale) {
+                              const TensorView& slots, const TensorView& positions, float scale,
+                              const TensorView& workspace) {
   constexpr const char* kName = "attention_decode_f16kv";
   COOKILLM_RETURN_IF_ERROR(check_caches(backend, k_cache, v_cache, kName));
   COOKILLM_RETURN_IF_ERROR(check_tensor(backend, q, kName, "q", DType::kF32, 3));
@@ -87,13 +94,21 @@ Status attention_decode_f16kv(Backend& backend, const TensorView& out, const Ten
                               std::to_string(kv_heads) + " kv heads");
   }
   COOKILLM_RETURN_IF_ERROR(check_rows(backend, slots, positions, n, kName));
+  COOKILLM_RETURN_IF_ERROR(check_tensor(backend, workspace, kName, "workspace", DType::kU8, 1));
+  const std::int64_t needed = attention_decode_workspace_bytes(n, heads, dim);
+  if (workspace.shape()[0] < needed ||
+      reinterpret_cast<std::uintptr_t>(workspace.data()) % alignof(float) != 0) {
+    return invalid(kName, "workspace needs " + std::to_string(needed) +
+                              " bytes, 4-byte aligned; it has " +
+                              std::to_string(workspace.shape()[0]));
+  }
   switch (backend.device()) {
   case Device::kHost:
     return host::attention_decode_f16kv(out, q, k_cache, v_cache, slots, positions, scale);
   case Device::kCuda:
 #if COOKILLM_WITH_CUDA
     return cuda::attention_decode_f16kv(static_cast<CudaBackend&>(backend), out, q, k_cache,
-                                        v_cache, slots, positions, scale);
+                                        v_cache, slots, positions, scale, workspace);
 #else
     break;
 #endif

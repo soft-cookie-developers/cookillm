@@ -407,10 +407,13 @@ TEST(AttentionF16kv, AttendsEveryWrittenPositionWithFloat16KeysAndValues) {
                     .is_ok());
     std::vector<float> q = random_values(heads * dim, 30 + t);
     std::vector<float> out(heads * dim);
-    ASSERT_TRUE(attention_decode_f16kv(backend, f32(out, {1, heads, dim}), f32(q, {1, heads, dim}),
-                                       view(k_cache, DType::kF16, cache_shape),
-                                       view(v_cache, DType::kF16, cache_shape), i32(slots, {1}),
-                                       i32(positions, {1}), scale)
+    std::vector<std::uint8_t> workspace(
+        static_cast<std::size_t>(attention_decode_workspace_bytes(1, heads, dim)));
+    ASSERT_TRUE(attention_decode_f16kv(
+                    backend, f32(out, {1, heads, dim}), f32(q, {1, heads, dim}),
+                    view(k_cache, DType::kF16, cache_shape), view(v_cache, DType::kF16, cache_shape),
+                    i32(slots, {1}), i32(positions, {1}), scale,
+                    view(workspace, DType::kU8, Dims({static_cast<std::int64_t>(workspace.size())})))
                     .is_ok());
     const auto rounded = [](float f) { return f16_bits_to_float(float_to_f16_bits(f)); };
     std::vector<float> want;

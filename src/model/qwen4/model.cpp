@@ -1,6 +1,7 @@
 #include "model/qwen4/model.hpp"
 
 #include "core/allocator.hpp"
+#include "kernels/attention_f16kv.hpp"
 #include "kernels/embedding.hpp"
 #include "kernels/hyper_connection.hpp"
 #include "model/qwen4/state.hpp"
@@ -165,7 +166,7 @@ std::size_t scratch_bytes(const Config& config, std::int64_t n) {
   // A bound on what the largest block holds at once: the mixer's normed streams and gate, or the
   // experts' gate, up and down outputs with their q8_1 forms, each a few times the
   // hyper-connection width per token, with an allocation's alignment for each of the few dozen
-  // tensors a block allocates.
+  // tensors a block allocates. Attention adds its workspace of partial sums.
   const auto hc_width = static_cast<std::size_t>(config.hc) * config.hidden;
   const auto expert_width =
       static_cast<std::size_t>(config.experts_used) * (2 * config.expert_ffn + config.hidden);
@@ -173,7 +174,10 @@ std::size_t scratch_bytes(const Config& config, std::int64_t n) {
       4 * sizeof(float) *
       (4 * hc_width + 2 * expert_width + static_cast<std::size_t>(config.conv_channels()) +
        static_cast<std::size_t>(config.value_width()));
-  return static_cast<std::size_t>(n) * per_row + 64 * kAllocationAlignment;
+  const auto attention_workspace = static_cast<std::size_t>(
+      attention_decode_workspace_bytes(1, config.heads, config.head_dim));
+  return static_cast<std::size_t>(n) * (per_row + attention_workspace) +
+         64 * kAllocationAlignment;
 }
 
 Result<HostStep> prepare_step(std::span<const StepRow> rows, const Model& model,
