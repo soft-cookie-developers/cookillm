@@ -22,6 +22,7 @@
 #include "kernels/hyper_connection.hpp"
 #include "kernels/moe_routing.hpp"
 #include "kernels/ngram_embedding.hpp"
+#include "kernels/row_gather.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -669,6 +670,33 @@ TEST_F(Qwen4KernelsGpu, Bf16EmbeddingWithAnIdOutsideTheTable) {
       ASSERT_TRUE(std::isnan(got[i])) << i;
     } else {
       ASSERT_EQ(got[i], want[i]) << i;
+    }
+  }
+}
+
+// The rows the head reads: named in any order, one twice, one outside the matrix (all NaN).
+TEST_F(Qwen4KernelsGpu, GatherRowsTakesTheNamedRows) {
+  const std::int64_t n = 6, width = 4 * 2048;
+  Buffer in = random({n, width}, 140);
+  const std::vector<std::int32_t> picks = {5, 0, 5, 6, 2};
+  Buffer rows = ints(picks);
+  Buffer out = zeros({5, width});
+  ASSERT_TRUE(gather_rows_f32(cpu_, host(out), host(in), host(rows)).is_ok());
+  ASSERT_TRUE(gather_rows_f32(gpu_, device(out), device(in), device(rows)).is_ok());
+  const std::vector<float> values = host_values<float>(in);
+  const std::vector<float> want = host_values<float>(out);
+  const std::vector<float> got = device_values<float>(out);
+  for (std::int64_t i = 0; i < 5; ++i) {
+    const std::int32_t row = picks[static_cast<std::size_t>(i)];
+    for (std::int64_t j = 0; j < width; ++j) {
+      const auto at = static_cast<std::size_t>(i * width + j);
+      if (row == n) {
+        ASSERT_TRUE(std::isnan(want[at]) && std::isnan(got[at])) << i << " " << j;
+      } else {
+        const float value = values[static_cast<std::size_t>(row * width + j)];
+        ASSERT_EQ(want[at], value) << i << " " << j;
+        ASSERT_EQ(got[at], value) << i << " " << j;
+      }
     }
   }
 }
