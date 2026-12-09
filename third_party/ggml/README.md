@@ -35,6 +35,9 @@ and only the F16 instances are vendored.
 Added here, in shim/, are the pieces of ggml.c, ggml-backend and ggml-cuda.cu those files call,
 without the rest of the backend:
 
+- ggml_abort.cpp: ggml_abort, which GGML_ABORT and GGML_ASSERT call, printing the message and
+  aborting. Its own host library (cookillm_ggml_abort), since the vendored llama.cpp tokenizer
+  (third_party/llama) calls it too and is built without CUDA.
 - ggml_cuda_runtime.cu: ggml_cuda_info() built from cudaGetDeviceProperties, device selection,
   error reporting, the context constructor, the PDL check, and get_mmvq_mmid_max_batch for NVIDIA
   GPUs (its tables copied from mmvq.cu). There is no memory pool: the caller installs one.

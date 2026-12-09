@@ -2,8 +2,9 @@
 // ggml.c and ggml-cuda.cu, which cookiLLM does not build. Each does what llama.cpp's does for
 // the one device and the uses cookiLLM has (see README.md here):
 //
-// - ggml_abort and ggml_cuda_error print the message and abort, as llama.cpp's do without an abort
-//   callback. cookiLLM checks every argument before calling into ggml, so either means a bug.
+// - ggml_cuda_error prints the message and aborts through ggml_abort (ggml_abort.cpp), as
+//   llama.cpp's does without an abort callback. cookiLLM checks every argument before calling
+//   into ggml, so either means a bug.
 // - ggml_cuda_set_device is llama.cpp's for physical devices, which are the only ones here.
 // - ggml_cuda_info describes the visible CUDA devices with the fields MMQ and the id helper read,
 //   computed as ggml_cuda_init does (compute capability as 100 * major + 10 * minor).
@@ -28,17 +29,6 @@
 #include <unordered_map>
 
 struct ggml_cuda_stream_context {};
-
-void ggml_abort(const char* file, int line, const char* fmt, ...) {
-  std::fflush(stdout);
-  std::fprintf(stderr, "%s:%d: ", file, line);
-  va_list args;
-  va_start(args, fmt);
-  std::vfprintf(stderr, fmt, args);
-  va_end(args);
-  std::fprintf(stderr, "\n");
-  std::abort();
-}
 
 void ggml_cuda_error(const char* stmt, const char* func, const char* file, int line,
                      const char* msg) {

@@ -4,6 +4,9 @@ if(COOKILLM_ENABLE_CUDA)
   target_link_libraries(cookillm-inspect PRIVATE cookillm_core_cuda)
 endif()
 
+add_executable(cookillm-text text/main.cpp)
+target_link_libraries(cookillm-text PRIVATE cookillm_text cookillm_json cookillm_warnings)
+
 # What the model-running apps share: choosing a backend, loading a model directory, reading ids.
 add_library(cookillm_app_common STATIC
   common/device.cpp

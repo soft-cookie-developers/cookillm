@@ -21,6 +21,11 @@ Copyright contributors to the vLLM project (https://github.com/vllm-project/vllm
 Licensed under the Apache License, Version 2.0 (see third_party/marlin/LICENSE).
 Files taken unmodified and files adapted are listed in third_party/marlin/README.md.
 
+llama.cpp's tokenizer and Jinja engine, from llama.cpp commit 7c02357 (third_party/llama)
+Copyright (c) 2023-2026 The ggml authors
+Licensed under the MIT License (see third_party/llama/LICENSE).
+Files taken unmodified are listed in third_party/llama/README.md.
+
 ggml, from llama.cpp commit 7c02357 (third_party/ggml, and adapted code in src/kernels/host and
 src/kernels/cuda)
 Copyright (c) 2023-2026 The ggml authors

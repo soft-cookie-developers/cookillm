@@ -98,6 +98,13 @@ target_link_libraries(cookillm_runtime_tests
   PRIVATE cookillm_runtime GTest::gtest_main cookillm_warnings)
 gtest_discover_tests(cookillm_runtime_tests)
 
+# The tokenizer and chat template through llama.cpp's own code: small templates, and the
+# checkpoint's own where host.env names it.
+add_executable(cookillm_text_tests text/chat_template_test.cpp text/tokenizer_test.cpp)
+target_link_libraries(cookillm_text_tests
+  PRIVATE cookillm_text cookillm_test_support GTest::gtest_main cookillm_warnings)
+gtest_discover_tests(cookillm_text_tests)
+
 # The pieces the apps share that need no model.
 add_executable(cookillm_app_tests apps/token_ids_test.cpp)
 target_include_directories(cookillm_app_tests PRIVATE ${PROJECT_SOURCE_DIR}/apps)

@@ -8,6 +8,14 @@ target_include_directories(cookillm_json SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE
 add_library(cookillm_ggml INTERFACE)
 target_include_directories(cookillm_ggml SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/ggml/include)
 
+# ggml_abort, which the vendored llama.cpp sources call on a failed assertion (ggml/README.md).
+add_library(cookillm_ggml_abort STATIC ggml/shim/ggml_abort.cpp)
+target_include_directories(cookillm_ggml_abort SYSTEM PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/ggml/upstream/include)
+
+# llama.cpp's tokenizer and Jinja engine (llama/README.md).
+add_subdirectory(llama)
+
 if(COOKILLM_ENABLE_CUDA)
   add_subdirectory(marlin)
   add_subdirectory(ggml)
