@@ -44,6 +44,8 @@ const char* usage() {
          "checkpoint (a path ending in .gguf).\n"
          "\n"
          "  --top <k>            tokens printed per position (default 64)\n"
+         "  --step-tokens <n>    Qwen4: tokens per step, at least 2; the prompt goes to each\n"
+         "                       sequence in runs of n / 2 (default 8)\n"
          "  --device cuda|host   where to run (default cuda)\n";
 }
 
@@ -52,8 +54,8 @@ Result<Options> parse_options(int argc, const char* const* argv) {
   bool has_ids = false;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
-    const bool takes_value =
-        arg == "--ids-file" || arg == "--prompt-tokens" || arg == "--top" || arg == "--device";
+    const bool takes_value = arg == "--ids-file" || arg == "--prompt-tokens" || arg == "--top" ||
+                             arg == "--device" || arg == "--step-tokens";
     if (takes_value && i + 1 >= argc) {
       return Status(StatusCode::kInvalidArgument, std::string(arg) + ": needs a value");
     }
@@ -69,6 +71,11 @@ Result<Options> parse_options(int argc, const char* const* argv) {
       COOKILLM_ASSIGN_OR_RETURN(options.prompt_tokens, parse_count(arg, value));
     } else if (arg == "--top") {
       COOKILLM_ASSIGN_OR_RETURN(options.top, parse_count(arg, value));
+    } else if (arg == "--step-tokens") {
+      COOKILLM_ASSIGN_OR_RETURN(options.step_tokens, parse_count(arg, value));
+      if (options.step_tokens < 2) {
+        return bad(arg, value);
+      }
     } else if (arg == "--device") {
       Result<apps::DeviceChoice> device = apps::parse_device(value);
       if (!device.is_ok()) {

@@ -12,14 +12,15 @@ Status invalid(const std::string& what) {
 }
 
 std::size_t logits_bytes(const qwen4::Model& model, const Qwen4Limits& limits) {
-  const std::size_t bytes = static_cast<std::size_t>(limits.max_seqs) *
+  const std::size_t bytes = static_cast<std::size_t>(limits.max_step_tokens) *
                             static_cast<std::size_t>(model.vocab()) * sizeof(float);
   return (bytes + kAllocationAlignment - 1) / kAllocationAlignment * kAllocationAlignment;
 }
 
-// The step inputs and the logits, for max_seqs rows.
+// The step inputs and the logits, for max_step_tokens rows.
 std::size_t io_bytes(const qwen4::Model& model, const Qwen4Limits& limits) {
-  return qwen4::step_input_bytes(model.config, limits.max_seqs) + logits_bytes(model, limits);
+  return qwen4::step_input_bytes(model.config, limits.max_step_tokens) +
+         logits_bytes(model, limits);
 }
 
 // The first n rows of a contiguous tensor.
@@ -33,14 +34,19 @@ Result<TensorView> first_rows(const TensorView& view, std::int64_t n) {
 
 std::size_t Qwen4Session::memory_bytes(const qwen4::Model& model, const Qwen4Limits& limits) {
   return qwen4::cache_bytes(model.config, limits.max_seqs, limits.max_tokens) +
-         qwen4::scratch_bytes(model.config, limits.max_seqs, limits.max_tokens) +
+         qwen4::scratch_bytes(model.config, limits.max_step_tokens, limits.max_tokens) +
          io_bytes(model, limits);
 }
 
 Result<Qwen4Session> Qwen4Session::create(Backend& backend, const qwen4::Model& model,
                                           const Qwen4Limits& limits) {
-  if (limits.max_seqs <= 0 || limits.max_tokens <= 0) {
+  if (limits.max_seqs <= 0 || limits.max_tokens <= 0 || limits.max_step_tokens <= 0) {
     return invalid("limits must all be positive");
+  }
+  if (limits.max_step_tokens < limits.max_seqs) {
+    return invalid("a step must hold a token of every sequence: max_step_tokens " +
+                   std::to_string(limits.max_step_tokens) + " is below max_seqs " +
+                   std::to_string(limits.max_seqs));
   }
   Result<DeviceArena> cache_arena = DeviceArena::create(
       backend.allocator(), qwen4::cache_bytes(model.config, limits.max_seqs, limits.max_tokens));
@@ -51,16 +57,19 @@ Result<Qwen4Session> Qwen4Session::create(Backend& backend, const qwen4::Model& 
   Result<DeviceArena> io_arena = DeviceArena::create(backend.allocator(), io_bytes(model, limits));
   COOKILLM_RETURN_IF_ERROR(io_arena.status());
   qwen4::StepInputs inputs;
-  COOKILLM_ASSIGN_OR_RETURN(inputs, qwen4::allocate_step_inputs(backend, io_arena.value(),
-                                                                model.config, limits.max_seqs));
+  COOKILLM_ASSIGN_OR_RETURN(
+      inputs,
+      qwen4::allocate_step_inputs(backend, io_arena.value(), model.config, limits.max_step_tokens));
   void* logits_data = nullptr;
   COOKILLM_ASSIGN_OR_RETURN(logits_data, io_arena.value().allocate(logits_bytes(model, limits)));
   TensorView logits;
-  COOKILLM_ASSIGN_OR_RETURN(logits, TensorView::contiguous(logits_data, DType::kF32,
-                                                           Dims({limits.max_seqs, model.vocab()}),
-                                                           backend.device()));
+  COOKILLM_ASSIGN_OR_RETURN(logits,
+                            TensorView::contiguous(logits_data, DType::kF32,
+                                                   Dims({limits.max_step_tokens, model.vocab()}),
+                                                   backend.device()));
   Result<DeviceArena> scratch = DeviceArena::create(
-      backend.allocator(), qwen4::scratch_bytes(model.config, limits.max_seqs, limits.max_tokens));
+      backend.allocator(),
+      qwen4::scratch_bytes(model.config, limits.max_step_tokens, limits.max_tokens));
   COOKILLM_RETURN_IF_ERROR(scratch.status());
   COOKILLM_RETURN_IF_ERROR(backend.synchronize());
   return Qwen4Session(backend, model, limits, std::move(cache_arena).value(),
@@ -112,27 +121,38 @@ Status Qwen4Session::remove_sequence(int seq) {
 Result<std::vector<float>> Qwen4Session::step(std::span<const int> seqs,
                                               std::span<const std::int32_t> ids) {
   if (seqs.size() != ids.size() || seqs.empty()) {
-    return invalid("a step takes one token for each of one or more sequences");
+    return invalid("a step takes one or more tokens, each with its sequence");
   }
+  if (static_cast<int>(seqs.size()) > limits_.max_step_tokens) {
+    return invalid("a step of " + std::to_string(seqs.size()) + " tokens is over the " +
+                   std::to_string(limits_.max_step_tokens) + " a step takes");
+  }
+  // Each run's history: the sequence's tokens, then the run's earlier tokens.
+  std::vector<std::vector<std::int32_t>> histories(seqs.size());
   std::vector<bool> seen(static_cast<std::size_t>(limits_.max_seqs), false);
   std::vector<qwen4::StepRow> rows;
   for (std::size_t i = 0; i < seqs.size(); ++i) {
     COOKILLM_RETURN_IF_ERROR(check(seqs[i]));
     const auto seq = static_cast<std::size_t>(seqs[i]);
-    if (seen[seq]) {
-      return invalid("sequence " + std::to_string(seqs[i]) + " appears twice in one step");
+    const bool continues = i > 0 && seqs[i - 1] == seqs[i];
+    if (seen[seq] && !continues) {
+      return invalid("sequence " + std::to_string(seqs[i]) +
+                     " has entries apart from each other in one step");
     }
     seen[seq] = true;
-    const std::vector<std::int32_t>& tokens = sequences_[seq].tokens;
-    if (static_cast<int>(tokens.size()) >= limits_.max_tokens) {
+    histories[i] = continues ? histories[i - 1] : sequences_[seq].tokens;
+    if (continues) {
+      histories[i].push_back(ids[i - 1]);
+    }
+    if (static_cast<int>(histories[i].size()) >= limits_.max_tokens) {
       return Status(StatusCode::kOutOfRange,
                     "qwen4 session: sequence " + std::to_string(seqs[i]) + " is full");
     }
     qwen4::StepRow row;
     row.token = ids[i];
     row.slot = seqs[i];
-    row.position = static_cast<std::int32_t>(tokens.size());
-    row.history = tokens;
+    row.position = static_cast<std::int32_t>(histories[i].size());
+    row.history = histories[i];
     rows.push_back(row);
   }
 

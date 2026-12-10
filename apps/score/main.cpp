@@ -9,6 +9,7 @@
 #include "runtime/qwen4_session.hpp"
 #include "runtime/sampler.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -54,10 +55,31 @@ Status score(Session& session, std::size_t vocab, double load_seconds,
   const std::array<int, 2> seqs = {forced, free_running};
 
   const auto prompt_start = std::chrono::steady_clock::now();
+  // The prompt goes to both sequences in runs: each step takes half its tokens from each.
   std::vector<float> logits;
-  for (int p = 0; p < options.prompt_tokens; ++p) {
-    const std::array<std::int32_t, 2> ids = {options.ids[p], options.ids[p]};
-    COOKILLM_ASSIGN_OR_RETURN(logits, session.step(seqs, ids));
+  const int run = std::max(1, session.max_step_tokens() / 2);
+  int prompt_steps = 0;
+  for (int p = 0; p < options.prompt_tokens; p += run) {
+    const int count = std::min(run, options.prompt_tokens - p);
+    std::vector<int> step_seqs;
+    std::vector<std::int32_t> ids;
+    for (const int seq : seqs) {
+      for (int j = 0; j < count; ++j) {
+        step_seqs.push_back(seq);
+        ids.push_back(options.ids[p + j]);
+      }
+    }
+    COOKILLM_ASSIGN_OR_RETURN(logits, session.step(step_seqs, ids));
+    ++prompt_steps;
+    if (p + count == options.prompt_tokens) {
+      // The rows of each sequence's last prompt token: count - 1 and 2 * count - 1.
+      std::vector<float> last(2 * vocab);
+      std::copy_n(logits.begin() + static_cast<std::ptrdiff_t>((count - 1) * vocab), vocab,
+                  last.begin());
+      std::copy_n(logits.begin() + static_cast<std::ptrdiff_t>((2 * count - 1) * vocab), vocab,
+                  last.begin() + static_cast<std::ptrdiff_t>(vocab));
+      logits = std::move(last);
+    }
   }
   const double prompt_seconds = seconds_since(prompt_start);
 
@@ -82,8 +104,8 @@ Status score(Session& session, std::size_t vocab, double load_seconds,
   }
   std::printf("\n");
 
-  std::fprintf(stderr, "loaded in %.1f s; prompt: %d steps of 2 sequences in %.2f s\n",
-               load_seconds, options.prompt_tokens, prompt_seconds);
+  std::fprintf(stderr, "loaded in %.1f s; prompt: %d tokens in %d steps of 2 sequences in %.2f s\n",
+               load_seconds, options.prompt_tokens, prompt_steps, prompt_seconds);
   if (continuation > 1) {
     std::fprintf(stderr, "continuation: %d steps of 2 sequences in %.2f s, %.2f steps/s\n",
                  continuation - 1, decode_seconds, (continuation - 1) / decode_seconds);
@@ -106,11 +128,13 @@ Status run_qwen4(const cookillm::score::Options& options) {
   const auto total = static_cast<int>(options.ids.size());
   cookillm::Qwen4Limits single;
   single.max_tokens = total;
+  single.max_step_tokens = options.step_tokens;
   print_memory(loaded->weights->used(), cookillm::Qwen4Session::memory_bytes(loaded->model, single),
                total);
   cookillm::Qwen4Limits limits;
   limits.max_seqs = 2;
   limits.max_tokens = total;
+  limits.max_step_tokens = options.step_tokens;
   Result<cookillm::Qwen4Session> made =
       cookillm::Qwen4Session::create(*loaded->backend, loaded->model, limits);
   COOKILLM_RETURN_IF_ERROR(made.status());

@@ -20,114 +20,117 @@ __device__ inline float warp_sum(float value) {
   return value;
 }
 
-// One thread per (token, channel).
+// One thread per channel, taking the step's rows in order, so that rows of one slot see each
+// other's inputs.
 __global__ void conv1d_silu_f32_kernel(float* out, const float* in, std::int64_t in_stride,
                                        float* state, std::int64_t slot_count, const float* weight,
                                        const std::int32_t* slots, std::int64_t channels, int width,
-                                       std::int64_t count) {
-  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-       i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
-    const std::int64_t t = i / channels;
-    const std::int64_t c = i % channels;
-    const std::int32_t slot = slots[t];
-    if (slot < 0 || slot >= slot_count) {
-      out[i] = __int_as_float(0x7fc00000);
-      continue;
-    }
-    const int history = width - 1;
-    float* h = state + (slot * channels + c) * history;
+                                       std::int64_t n) {
+  const int history = width - 1;
+  for (std::int64_t c = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       c < channels; c += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
     const float* w = weight + c * width;
-    const float xc = in[t * in_stride + c];
-    float sum = 0.0f;
-    for (int j = 0; j < history; ++j) {
-      sum += w[j] * h[j];
+    for (std::int64_t t = 0; t < n; ++t) {
+      const std::int32_t slot = slots[t];
+      if (slot < 0 || slot >= slot_count) {
+        out[t * channels + c] = __int_as_float(0x7fc00000);
+        continue;
+      }
+      float* h = state + (slot * channels + c) * history;
+      const float xc = in[t * in_stride + c];
+      float sum = 0.0f;
+      for (int j = 0; j < history; ++j) {
+        sum += w[j] * h[j];
+      }
+      sum += w[history] * xc;
+      out[t * channels + c] = sum / (1.0f + expf(-sum));
+      for (int j = 0; j + 1 < history; ++j) {
+        h[j] = h[j + 1];
+      }
+      h[history - 1] = xc;
     }
-    sum += w[history] * xc;
-    out[i] = sum / (1.0f + expf(-sum));
-    for (int j = 0; j + 1 < history; ++j) {
-      h[j] = h[j + 1];
-    }
-    h[history - 1] = xc;
   }
 }
 
-// Grid (row chunks, value heads, tokens). Every warp normalizes q and k itself, holding the key
-// values i = lane + 32 m, then updates whole state rows: rows are independent.
+// Grid (row chunks, value heads). Each warp takes the step's rows in order, so that rows of one
+// slot see each other's state: for each it normalizes q and k itself, holding the key values
+// i = lane + 32 m, then updates whole state rows, which are independent.
 __global__ void gated_delta_step_f32_kernel(float* out, const float* conv, std::int64_t width,
                                             const float* beta_alpha, const float* dt_bias,
                                             const float* a, float* state, std::int64_t slot_count,
-                                            const std::int32_t* slots, int key_heads,
+                                            const std::int32_t* slots, int n, int key_heads,
                                             int value_heads, int dim, float eps) {
-  const int t = blockIdx.z;
   const int h = blockIdx.y;
   const int lane = threadIdx.x % 32;
   const int warp = threadIdx.x / 32;
-  const std::int32_t slot = slots[t];
-  float* y = out + (static_cast<std::int64_t>(t) * value_heads + h) * dim;
   const int row_start = blockIdx.x * kRowsPerBlock;
-  if (slot < 0 || slot >= slot_count) {
-    for (int j = row_start + warp; j < row_start + kRowsPerBlock && j < dim; j += kWarps) {
-      if (lane == 0) {
-        y[j] = __int_as_float(0x7fc00000);
-      }
-    }
-    return;
-  }
-  const float* row = conv + t * width;
-  const int kh = h % key_heads;
-  const float* q_in = row + kh * dim;
-  const float* k_in = row + (key_heads + kh) * dim;
-  const float* v = row + 2 * key_heads * dim + h * dim;
   const int per_lane = (dim + 31) / 32;
-
-  float q[kMaxPerLane];
-  float k[kMaxPerLane];
-  float q_sq = 0.0f;
-  float k_sq = 0.0f;
-  for (int m = 0; m < per_lane; ++m) {
-    const int i = lane + 32 * m;
-    q[m] = i < dim ? q_in[i] : 0.0f;
-    k[m] = i < dim ? k_in[i] : 0.0f;
-    q_sq += q[m] * q[m];
-    k_sq += k[m] * k[m];
-  }
-  const float q_inv = rsqrtf(warp_sum(q_sq) + eps);
-  const float k_inv = rsqrtf(warp_sum(k_sq) + eps);
-  for (int m = 0; m < per_lane; ++m) {
-    q[m] *= q_inv;
-    k[m] *= k_inv;
-  }
-
-  const float* ba = beta_alpha + static_cast<std::int64_t>(t) * 2 * value_heads;
-  const float beta = 1.0f / (1.0f + expf(-ba[h]));
-  const float z = ba[value_heads + h] + dt_bias[h];
-  const float softplus = z > 20.0f ? z : log1pf(expf(z));
-  const float g = expf(softplus * a[h]);
+  const int kh = h % key_heads;
   const float scale = rsqrtf(static_cast<float>(dim));
-
-  float* s = state + ((static_cast<std::int64_t>(slot) * value_heads + h) * dim) * dim;
-  for (int j = row_start + warp; j < row_start + kRowsPerBlock && j < dim; j += kWarps) {
-    float* s_row = s + static_cast<std::int64_t>(j) * dim;
-    float values[kMaxPerLane];
-    float dot = 0.0f;
-    for (int m = 0; m < per_lane; ++m) {
-      const int i = lane + 32 * m;
-      values[m] = i < dim ? s_row[i] * g : 0.0f;
-      dot += values[m] * k[m];
-    }
-    const float d = (v[j] - warp_sum(dot)) * beta;
-    float out_dot = 0.0f;
-    for (int m = 0; m < per_lane; ++m) {
-      const int i = lane + 32 * m;
-      values[m] += k[m] * d;
-      if (i < dim) {
-        s_row[i] = values[m];
+  for (int t = 0; t < n; ++t) {
+    const std::int32_t slot = slots[t];
+    float* y = out + (static_cast<std::int64_t>(t) * value_heads + h) * dim;
+    if (slot < 0 || slot >= slot_count) {
+      for (int j = row_start + warp; j < row_start + kRowsPerBlock && j < dim; j += kWarps) {
+        if (lane == 0) {
+          y[j] = __int_as_float(0x7fc00000);
+        }
       }
-      out_dot += values[m] * q[m];
+      continue;
     }
-    out_dot = warp_sum(out_dot);
-    if (lane == 0) {
-      y[j] = out_dot * scale;
+    const float* row = conv + t * width;
+    const float* q_in = row + kh * dim;
+    const float* k_in = row + (key_heads + kh) * dim;
+    const float* v = row + 2 * key_heads * dim + h * dim;
+
+    float q[kMaxPerLane];
+    float k[kMaxPerLane];
+    float q_sq = 0.0f;
+    float k_sq = 0.0f;
+    for (int m = 0; m < per_lane; ++m) {
+      const int i = lane + 32 * m;
+      q[m] = i < dim ? q_in[i] : 0.0f;
+      k[m] = i < dim ? k_in[i] : 0.0f;
+      q_sq += q[m] * q[m];
+      k_sq += k[m] * k[m];
+    }
+    const float q_inv = rsqrtf(warp_sum(q_sq) + eps);
+    const float k_inv = rsqrtf(warp_sum(k_sq) + eps);
+    for (int m = 0; m < per_lane; ++m) {
+      q[m] *= q_inv;
+      k[m] *= k_inv;
+    }
+
+    const float* ba = beta_alpha + static_cast<std::int64_t>(t) * 2 * value_heads;
+    const float beta = 1.0f / (1.0f + expf(-ba[h]));
+    const float z = ba[value_heads + h] + dt_bias[h];
+    const float softplus = z > 20.0f ? z : log1pf(expf(z));
+    const float g = expf(softplus * a[h]);
+
+    float* s = state + ((static_cast<std::int64_t>(slot) * value_heads + h) * dim) * dim;
+    for (int j = row_start + warp; j < row_start + kRowsPerBlock && j < dim; j += kWarps) {
+      float* s_row = s + static_cast<std::int64_t>(j) * dim;
+      float values[kMaxPerLane];
+      float dot = 0.0f;
+      for (int m = 0; m < per_lane; ++m) {
+        const int i = lane + 32 * m;
+        values[m] = i < dim ? s_row[i] * g : 0.0f;
+        dot += values[m] * k[m];
+      }
+      const float d = (v[j] - warp_sum(dot)) * beta;
+      float out_dot = 0.0f;
+      for (int m = 0; m < per_lane; ++m) {
+        const int i = lane + 32 * m;
+        values[m] += k[m] * d;
+        if (i < dim) {
+          s_row[i] = values[m];
+        }
+        out_dot += values[m] * q[m];
+      }
+      out_dot = warp_sum(out_dot);
+      if (lane == 0) {
+        y[j] = out_dot * scale;
+      }
     }
   }
 }
@@ -136,18 +139,19 @@ __global__ void gated_delta_step_f32_kernel(float* out, const float* conv, std::
 
 Status conv1d_silu_f32(CudaBackend& backend, const TensorView& out, const TensorView& in,
                        const TensorView& state, const TensorView& weight, const TensorView& slots) {
-  const std::int64_t count = out.numel();
-  if (count == 0) {
+  const std::int64_t n = out.shape()[0];
+  const std::int64_t channels = out.shape()[1];
+  if (n == 0 || channels == 0) {
     return Status::ok();
   }
   constexpr int kThreads = 256;
-  const std::int64_t wanted = (count + kThreads - 1) / kThreads;
+  const std::int64_t wanted = (channels + kThreads - 1) / kThreads;
   conv1d_silu_f32_kernel<<<static_cast<unsigned>(wanted < 65535 ? wanted : 65535), kThreads, 0,
                            backend.stream()>>>(
       static_cast<float*>(out.data()), static_cast<const float*>(in.data()), in.strides()[0],
       static_cast<float*>(state.data()), state.shape()[0], static_cast<const float*>(weight.data()),
-      static_cast<const std::int32_t*>(slots.data()), in.shape()[1],
-      static_cast<int>(weight.shape()[1]), count);
+      static_cast<const std::int32_t*>(slots.data()), channels, static_cast<int>(weight.shape()[1]),
+      n);
   COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
   return Status::ok();
 }
@@ -162,17 +166,17 @@ Status gated_delta_step_f32(CudaBackend& backend, const TensorView& out, const T
   if (n == 0) {
     return Status::ok();
   }
-  if (n > 65535 || value_heads > 65535) {
-    return Status(StatusCode::kInvalidArgument, "gated_delta_step_f32: too many tokens or heads");
+  if (value_heads > 65535) {
+    return Status(StatusCode::kInvalidArgument, "gated_delta_step_f32: too many heads");
   }
   const dim3 grid(static_cast<unsigned>((dim + kRowsPerBlock - 1) / kRowsPerBlock),
-                  static_cast<unsigned>(value_heads), static_cast<unsigned>(n));
+                  static_cast<unsigned>(value_heads));
   gated_delta_step_f32_kernel<<<grid, kWarps * 32, 0, backend.stream()>>>(
       static_cast<float*>(out.data()), static_cast<const float*>(conv.data()), conv.shape()[1],
       static_cast<const float*>(beta_alpha.data()), static_cast<const float*>(dt_bias.data()),
       static_cast<const float*>(a.data()), static_cast<float*>(state.data()), state.shape()[0],
-      static_cast<const std::int32_t*>(slots.data()), static_cast<int>(key_heads),
-      static_cast<int>(value_heads), static_cast<int>(dim), eps);
+      static_cast<const std::int32_t*>(slots.data()), static_cast<int>(n),
+      static_cast<int>(key_heads), static_cast<int>(value_heads), static_cast<int>(dim), eps);
   COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
   return Status::ok();
 }

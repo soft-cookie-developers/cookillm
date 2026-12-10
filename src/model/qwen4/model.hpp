@@ -79,8 +79,9 @@ Result<Cache> create_cache(Backend& backend, DeviceArena& arena, const Config& c
 // positions need no clearing: a sequence reads only what it wrote.
 Status clear_slot(Backend& backend, const Cache& cache, std::int64_t slot);
 
-// One row of a decode step: a sequence's new token, its slot and position, and the tokens before
-// it in the sequence (oldest first; the n-gram hash reads the last few).
+// One row of a step: a sequence's new token, its slot and position, and the tokens before it in
+// the sequence (oldest first; the n-gram hash reads the last few). Rows that share a slot are one
+// run of that sequence's next tokens: adjacent, at consecutive positions, in order.
 struct StepRow {
   std::int32_t token = 0;
   std::int32_t slot = 0;

@@ -117,6 +117,52 @@ TEST_F(QsaIndexerGpu, WritesAndPoolsKeysAsTheHostDoes) {
   }
 }
 
+// Runs of one slot in a step (slot 0's first nine positions, then slot 1's first six) write and
+// pool the same cache, bit for bit, as their tokens one call each: a pool whose members are rows of
+// the same call reads them from the call's keys.
+TEST_F(QsaIndexerGpu, RunsPoolAsTheirTokensOneByOne) {
+  const std::int64_t capacity = 12;
+  const Dims shape({2, capacity, 2, kDim});
+  const std::vector<std::uint16_t> empty(static_cast<std::size_t>(shape.product()), 0);
+  const TensorView run_cache = device_copy(empty, DType::kF16, shape);
+  const TensorView step_cache = device_copy(empty, DType::kF16, shape);
+  std::vector<float> norm = random_values(kDim, 3);
+  const TensorView device_norm = device_copy(norm, DType::kF32, Dims({1, kDim}));
+  std::vector<std::int32_t> slot_ids;
+  std::vector<std::int32_t> positions;
+  for (std::int32_t p = 0; p < 9; ++p) {
+    slot_ids.push_back(0);
+    positions.push_back(p);
+  }
+  for (std::int32_t p = 0; p < 6; ++p) {
+    slot_ids.push_back(1);
+    positions.push_back(p);
+  }
+  const auto n = static_cast<std::int64_t>(slot_ids.size());
+  const std::vector<float> keys = random_values(static_cast<std::size_t>(n * kDim), 4);
+  const TensorView device_keys = device_copy(keys, DType::kF32, Dims({n, kDim}));
+  ASSERT_TRUE(qsa_write_keys(gpu_, run_cache, device_keys,
+                             device_copy(slot_ids, DType::kI32, Dims({n})),
+                             device_copy(positions, DType::kI32, Dims({n})), device_norm, 1e-6f,
+                             kRatio, 64, 1e7f)
+                  .is_ok());
+  for (std::int64_t t = 0; t < n; ++t) {
+    const TensorView key =
+        TensorView::strided(static_cast<float*>(device_keys.data()) + t * kDim, DType::kF32,
+                            Dims({1, kDim}), Dims({kDim, 1}), Device::kCuda)
+            .value();
+    ASSERT_TRUE(qsa_write_keys(
+                    gpu_, step_cache, key,
+                    device_copy(std::vector<std::int32_t>{slot_ids[static_cast<std::size_t>(t)]},
+                                DType::kI32, Dims({1})),
+                    device_copy(std::vector<std::int32_t>{positions[static_cast<std::size_t>(t)]},
+                                DType::kI32, Dims({1})),
+                    device_norm, 1e-6f, kRatio, 64, 1e7f)
+                    .is_ok());
+  }
+  EXPECT_EQ(host_copy<std::uint16_t>(run_cache), host_copy<std::uint16_t>(step_cache));
+}
+
 // Random pooled keys with groups of equal keys, so the cut falls among equal scores, at positions
 // that read every position, just past the budget, and far past it.
 TEST_F(QsaIndexerGpu, SelectsTheSameBlocksAsTheHost) {
