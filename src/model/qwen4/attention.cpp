@@ -1,6 +1,7 @@
 #include "model/qwen4/attention.hpp"
 
 #include "kernels/attention_f16kv.hpp"
+#include "kernels/attention_prefill_f16kv.hpp"
 #include "kernels/f32_activation.hpp"
 #include "kernels/f32_norm_rope.hpp"
 #include "kernels/qsa_indexer.hpp"
@@ -17,6 +18,15 @@ std::size_t indexer_scratch_bytes(const Config& config, std::int64_t capacity) {
       qsa_selection_width(config.indexer_top_k, config.compress_ratio) + 1);
   return (floats + selection) * sizeof(float) +
          static_cast<std::size_t>(qsa_select_workspace_bytes(1, capacity, config.compress_ratio));
+}
+
+std::size_t attention_prefill_scratch_bytes(const Backend& backend, const Config& config,
+                                            std::int64_t n, std::int64_t capacity) {
+  if (n < kLongRunTokens) {
+    return 0;
+  }
+  return static_cast<std::size_t>(attention_prefill_workspace_bytes(
+      backend, n, qsa_selection_width(config.indexer_top_k, config.compress_ratio), capacity));
 }
 
 Result<Attention> load_attention(Backend& backend, DeviceArena& arena,
@@ -51,6 +61,7 @@ Result<Attention> load_attention(Backend& backend, DeviceArena& arena,
   COOKILLM_ASSIGN_OR_RETURN(ix.k_norm,
                             load_f32(backend, arena, checkpoint, p + "indexer.k_norm.weight",
                                      Dims({1, config.indexer_dim})));
+  a.prefill = attention_prefill_supported(backend, config.heads, config.kv_heads, config.head_dim);
   return a;
 }
 
@@ -191,9 +202,44 @@ Status attention_decode(Backend& backend, DeviceArena& scratch, const TensorView
     COOKILLM_ASSIGN_OR_RETURN(
         workspace, allocate(backend, scratch, DType::kU8,
                             Dims({attention_decode_workspace_bytes(n, config.heads, d)})));
-    COOKILLM_RETURN_IF_ERROR(attention_decode_f16kv(backend, attended, q, cache.k, cache.v,
-                                                    step.slots, step.positions, scale, workspace,
-                                                    selected, counts));
+    // Rows start to start + count - 1, by the decode kernel or, for a long run, the prefill kernel.
+    const auto attend = [&](std::int64_t start, std::int64_t count, bool run) -> Status {
+      if (count == 0) {
+        return Status::ok();
+      }
+      TensorView rows_out, rows_q, rows_slots, rows_positions, rows_selected, rows_counts;
+      COOKILLM_ASSIGN_OR_RETURN(rows_out, attended.narrow(0, start, count));
+      COOKILLM_ASSIGN_OR_RETURN(rows_q, q.narrow(0, start, count));
+      COOKILLM_ASSIGN_OR_RETURN(rows_slots, step.slots.narrow(0, start, count));
+      COOKILLM_ASSIGN_OR_RETURN(rows_positions, step.positions.narrow(0, start, count));
+      COOKILLM_ASSIGN_OR_RETURN(rows_selected, selected.narrow(0, start, count));
+      COOKILLM_ASSIGN_OR_RETURN(rows_counts, counts.narrow(0, start, count));
+      if (!run) {
+        return attention_decode_f16kv(backend, rows_out, rows_q, cache.k, cache.v, rows_slots,
+                                      rows_positions, scale, workspace, rows_selected, rows_counts);
+      }
+      const DeviceArena::Mark run_start = scratch.mark();
+      const Status run_status = [&]() -> Status {
+        const std::int64_t bytes = attention_prefill_workspace_bytes(
+            backend, count, selected.shape()[1], cache.k.shape()[1]);
+        TensorView run_workspace;
+        COOKILLM_ASSIGN_OR_RETURN(run_workspace,
+                                  allocate(backend, scratch, DType::kU8, Dims({bytes})));
+        return attention_prefill_f16kv(backend, rows_out, rows_q, cache.k, cache.v, rows_slots,
+                                       rows_selected, rows_counts, scale, run_workspace);
+      }();
+      COOKILLM_RETURN_IF_ERROR(scratch.release_to(run_start));
+      return run_status;
+    };
+    std::int64_t next = 0;
+    if (layer.prefill) {
+      for (const Run& run : step.long_runs) {
+        COOKILLM_RETURN_IF_ERROR(attend(next, run.start - next, false));
+        COOKILLM_RETURN_IF_ERROR(attend(run.start, run.count, true));
+        next = run.start + run.count;
+      }
+    }
+    COOKILLM_RETURN_IF_ERROR(attend(next, n - next, false));
     COOKILLM_RETURN_IF_ERROR(sigmoid_mul_f32(backend, attended, attended, gate));
     TensorView flat;
     COOKILLM_ASSIGN_OR_RETURN(flat, TensorView::contiguous(attended.data(), DType::kF32,

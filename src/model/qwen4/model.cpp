@@ -236,7 +236,9 @@ std::size_t scratch_bytes(const Backend& backend, const Model& model, std::int64
   return static_cast<std::size_t>(n) *
              (per_row + attention_workspace + normed + indexer_scratch_bytes(config, capacity)) +
          static_cast<std::size_t>(products_workspace_bytes(backend, model, n)) +
-         deltanet_workspace_bytes(config, n) + 64 * kAllocationAlignment;
+         std::max(deltanet_workspace_bytes(config, n),
+                  attention_prefill_scratch_bytes(backend, config, n, capacity)) +
+         64 * kAllocationAlignment;
 }
 
 Result<HostStep> prepare_step(std::span<const StepRow> rows, const Model& model,

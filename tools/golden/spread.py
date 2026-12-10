@@ -9,7 +9,9 @@ has held every golden top-20 token so far, and its count of absent tokens is rep
 
 The positions: two greedy vLLM recordings are in effect teacher-forced on each other's tokens only
 up to the first position where they differ, so the spread is measured on that shared prefix of
-each prompt, and the engine is scored on the same positions.
+each prompt, and the engine is scored on the same positions. A llama.cpp recording has no reading
+at a token that ends partway through a character (record_llamacpp.py); a position where either
+side has none is left out of the measure.
 """
 
 import json
@@ -40,12 +42,14 @@ def deltas(golden_tops, other_tops, positions):
     """|golden - other| over the golden's top tokens at the first `positions` positions, and the
     number of those tokens the other side did not list.
 
-    Both arguments hold one {token id: log probability} dict per position; keys may be strings,
-    as JSON stores them.
+    Both arguments hold one {token id: log probability} dict per position, or None where a
+    recording has no reading; keys may be strings, as JSON stores them.
     """
     found = []
     absent = 0
     for position in range(positions):
+        if golden_tops[position] is None or other_tops[position] is None:
+            continue
         other = {int(k): v for k, v in other_tops[position].items()}
         for token, logprob in golden_tops[position].items():
             other_logprob = other.get(int(token))

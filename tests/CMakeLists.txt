@@ -29,7 +29,8 @@ add_library(cookillm_test_support STATIC
   support/mmvq_refs.cpp
   support/mmq_refs.cpp
   support/f32_refs.cpp
-  support/gdn_refs.cpp)
+  support/gdn_refs.cpp
+  support/sparse_attention_ref.cpp)
 target_include_directories(cookillm_test_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(cookillm_test_support
   PRIVATE COOKILLM_HOST_ENV_PATH="${PROJECT_SOURCE_DIR}/host.env")
@@ -130,6 +131,7 @@ if(COOKILLM_GPU_TESTS)
     gpu/ggml_matmul_gpu_test.cpp
     gpu/f32_matmul_gpu_test.cpp
     gpu/gated_delta_chunked_gpu_test.cpp
+    gpu/attention_prefill_gpu_test.cpp
     gpu/layer_ops_gpu_test.cpp
     gpu/full_attention_gpu_test.cpp
     gpu/gated_deltanet_gpu_test.cpp

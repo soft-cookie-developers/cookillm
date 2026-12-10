@@ -74,6 +74,8 @@ add_library(cookillm_kernels STATIC
   kernels/gated_delta_f32.cpp
   kernels/gated_delta_chunked.cpp
   kernels/attention_f16kv.cpp
+  kernels/attention_prefill_ggml.cpp
+  kernels/attention_prefill_f16kv.cpp
   kernels/ngram_embedding.cpp
   kernels/host/dequant_int4.cpp
   kernels/host/ggml_dequant.cpp
@@ -127,6 +129,8 @@ if(COOKILLM_ENABLE_CUDA)
     kernels/cuda/gated_delta_f32.cu
     kernels/cuda/gated_delta_chunked.cu
     kernels/cuda/attention_f16kv.cu
+    kernels/cuda/attention_prefill_ggml.cu
+    kernels/cuda/attention_prefill_f16kv.cu
     kernels/cuda/ngram_embedding.cu
     kernels/cuda/marlin/marlin_gemm.cu
     kernels/cuda/marlin/marlin_repack.cu

@@ -22,6 +22,8 @@ struct CudaDeviceProperties {
   int multiprocessor_count = 0;
   // Dynamic shared memory one block may use after opting in with cudaFuncSetAttribute.
   int max_shared_memory_per_block_optin = 0;
+  // Resident CUDA blocks one multiprocessor holds at most.
+  int max_blocks_per_multiprocessor = 0;
 };
 
 class CudaBackend final : public Backend {

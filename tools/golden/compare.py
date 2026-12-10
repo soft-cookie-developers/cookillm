@@ -5,7 +5,8 @@ golden continuation and reports its most probable tokens at each generated posit
 forced); the other generates greedily for as many tokens (free running). This script reads both
 and checks:
 
-  top-1        the engine's most probable token equals vLLM's on at least 99% of positions
+  top-1        the engine's most probable token equals vLLM's on at least 99% of the positions the
+               golden has a reading for
   logprobs     the engine's |delta logprob| from vLLM on vLLM's top 20 tokens is no wider than
                vLLM's own: its p50, p90, p99 and max each round to no more 1/16-nat bf16 grid
                steps than those of a second vLLM recording (another attention backend) against
@@ -120,7 +121,12 @@ def compare_prompt(golden, forced, greedy, scored):
         raise RuntimeError(f"{golden['name']}: {len(forced)} forced and {len(greedy)} greedy "
                            f"positions for {steps} golden tokens")
     top1_agree = 0
+    read = 0
     for engine, reference in zip(forced, golden["top_logprobs"]):
+        # A llama.cpp golden has no reading where a token ends partway through a character.
+        if reference is None:
+            continue
+        read += 1
         reference = {int(k): v for k, v in reference.items()}
         vllm_top1 = max(reference.items(), key=lambda kv: (kv[1], -kv[0]))[0]
         # The engine lists its tokens most probable first.
@@ -135,6 +141,7 @@ def compare_prompt(golden, forced, greedy, scored):
         matched += 1
     return {
         "steps": steps,
+        "read": read,
         "top1_agree": top1_agree,
         "scored_positions": scored,
         "scored_deltas": scored_deltas,
@@ -170,7 +177,7 @@ def main():
         result["engine_stderr"] = output["stderr"].strip().splitlines()
         results[name] = result
         print(f"{name:26s} {result['prompt_tokens']:6d} prompt  "
-              f"top-1 {result['top1_agree']}/{result['steps']}  "
+              f"top-1 {result['top1_agree']}/{result['read']}  "
               f"scored {scored[name]:3d}  "
               f"max delta {result['all_positions']['max']:.4f}  "
               f"greedy {result['greedy_matched']}/{result['greedy_needed']}  "
@@ -181,7 +188,7 @@ def main():
                                  sum(r["scored_absent"] for r in results.values()))
 
     steps = sum(r["steps"] for r in results.values())
-    top1 = sum(r["top1_agree"] for r in results.values()) / steps
+    top1 = sum(r["top1_agree"] for r in results.values()) / sum(r["read"] for r in results.values())
     greedy_ok = sum(r["greedy_matched"] >= r["greedy_needed"] for r in results.values())
     longest = max(results.values(), key=lambda r: r["prompt_tokens"])
     memory_gb = longest["one_sequence_gib"] * 1024**3 / 1e9 if longest["one_sequence_gib"] else None

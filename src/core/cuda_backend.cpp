@@ -50,6 +50,9 @@ Result<CudaBackend> CudaBackend::create() {
   COOKILLM_CUDA_RETURN_IF_ERROR(
       cudaDeviceGetAttribute(&properties.max_shared_memory_per_block_optin,
                              cudaDevAttrMaxSharedMemoryPerBlockOptin, properties.device));
+  COOKILLM_CUDA_RETURN_IF_ERROR(cudaDeviceGetAttribute(&properties.max_blocks_per_multiprocessor,
+                                                       cudaDevAttrMaxBlocksPerMultiprocessor,
+                                                       properties.device));
 
   Stream stream;
   COOKILLM_ASSIGN_OR_RETURN(stream, Stream::create());

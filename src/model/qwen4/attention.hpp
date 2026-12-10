@@ -41,6 +41,7 @@ struct Attention {
   TensorView q_norm; // F32 [1, head_dim]
   TensorView k_norm; // F32 [1, head_dim]
   Indexer indexer;
+  bool prefill = false; // the backend runs attention_prefill_f16kv for these heads
 };
 
 // The f16 key and value cache, and the indexer's raw and pooled keys, per sequence slot.
@@ -54,6 +55,11 @@ struct AttentionCache {
 // `capacity` positions: the indexer's keys, query, scores and selection.
 std::size_t indexer_scratch_bytes(const Config& config, std::int64_t capacity);
 
+// Scratch bytes attention_decode() takes for a long run of up to `n` rows beyond the rest: the
+// workspace of attention_prefill_f16kv, or 0 when a step of `n` rows has no long run.
+std::size_t attention_prefill_scratch_bytes(const Backend& backend, const Config& config,
+                                            std::int64_t n, std::int64_t capacity);
+
 Result<Attention> load_attention(Backend& backend, DeviceArena& arena,
                                  const GgufCheckpoint& checkpoint, int layer, const Config& config);
 
@@ -64,7 +70,8 @@ Result<AttentionCache> create_attention_cache(Backend& backend, DeviceArena& are
 std::size_t attention_cache_bytes(const Config& config, std::int64_t slots, std::int64_t capacity);
 
 // out (F32 [n, hidden]) = the block applied to x (F32 [n, hidden]); `q8` is x's q8_1 form. Writes
-// each token's key and value at its position first.
+// each token's key and value at its position first. Where layer.prefill, the step's long runs
+// attend by attention_prefill_f16kv, a run at a time, and its other rows row by row.
 Status attention_decode(Backend& backend, DeviceArena& scratch, const TensorView& out,
                         const TensorView& x, const TensorView& q8, const Attention& layer,
                         const AttentionCache& cache, const Step& step, const Config& config);
