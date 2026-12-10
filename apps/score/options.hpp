@@ -4,6 +4,7 @@
 
 #include "../common/device.hpp"
 #include "core/status.hpp"
+#include "model/qwen4/attention.hpp"
 
 #include <cstdint>
 #include <string>
@@ -19,6 +20,8 @@ struct Options {
   int top = 64;
   // Qwen4: tokens in one step, the prompt going to both sequences in runs of half as many.
   int step_tokens = 8;
+  // Qwen4: how the attention caches hold their values.
+  qwen4::KvFormat kv = qwen4::KvFormat::kF16;
   apps::DeviceChoice device = apps::DeviceChoice::kCuda;
 };
 

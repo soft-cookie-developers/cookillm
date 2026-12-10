@@ -2,6 +2,7 @@
 
 #include "cookillm/config.hpp"
 #include "kernels/checks.hpp"
+#include "kernels/q4_0.hpp"
 
 #if COOKILLM_WITH_CUDA
 #include "core/cuda_backend.hpp"
@@ -57,15 +58,15 @@ std::int64_t attention_prefill_workspace_bytes(const Backend& backend, std::int6
   return 0;
 }
 
-Status attention_prefill_f16kv(Backend& backend, const TensorView& out, const TensorView& q,
-                               const TensorView& k_cache, const TensorView& v_cache,
-                               const TensorView& slots, const TensorView& selected,
-                               const TensorView& counts, float scale, const TensorView& workspace) {
-  constexpr const char* kName = "attention_prefill_f16kv";
+namespace {
+
+// The checks both cache formats share; the caches' own type and shape are checked by the caller.
+Status check_prefill(Backend& backend, const TensorView& out, const TensorView& q,
+                     const TensorView& k_cache, const TensorView& v_cache, const TensorView& slots,
+                     const TensorView& selected, const TensorView& counts,
+                     const TensorView& workspace, const char* kName) {
   COOKILLM_RETURN_IF_ERROR(check_tensor(backend, out, kName, "out", DType::kF32, 3));
   COOKILLM_RETURN_IF_ERROR(check_tensor(backend, q, kName, "q", DType::kF32, 3));
-  COOKILLM_RETURN_IF_ERROR(check_tensor(backend, k_cache, kName, "k_cache", DType::kF16, 4));
-  COOKILLM_RETURN_IF_ERROR(check_tensor(backend, v_cache, kName, "v_cache", DType::kF16, 4));
   COOKILLM_RETURN_IF_ERROR(check_tensor(backend, slots, kName, "slots", DType::kI32, 1));
   COOKILLM_RETURN_IF_ERROR(check_tensor(backend, selected, kName, "selected", DType::kI32, 2));
   COOKILLM_RETURN_IF_ERROR(check_tensor(backend, counts, kName, "counts", DType::kI32, 1));
@@ -89,8 +90,6 @@ Status attention_prefill_f16kv(Backend& backend, const TensorView& out, const Te
   }
   COOKILLM_RETURN_IF_ERROR(check_shape(out, Dims({n, heads, dim}), kName, "out"));
   COOKILLM_RETURN_IF_ERROR(check_shape(v_cache, k_cache.shape(), kName, "v_cache"));
-  COOKILLM_RETURN_IF_ERROR(
-      check_shape(k_cache, Dims({k_cache.shape()[0], capacity, kv_heads, dim}), kName, "k_cache"));
   COOKILLM_RETURN_IF_ERROR(check_shape(slots, Dims({n}), kName, "slots"));
   COOKILLM_RETURN_IF_ERROR(check_shape(counts, Dims({n}), kName, "counts"));
   if (selected.shape()[0] != n || selected.shape()[1] < 1) {
@@ -103,9 +102,48 @@ Status attention_prefill_f16kv(Backend& backend, const TensorView& out, const Te
     return invalid(kName, "workspace holds " + std::to_string(workspace.shape()[0]) + " bytes, " +
                               std::to_string(needed) + " are needed");
   }
+  return Status::ok();
+}
+
+} // namespace
+
+Status attention_prefill_f16kv(Backend& backend, const TensorView& out, const TensorView& q,
+                               const TensorView& k_cache, const TensorView& v_cache,
+                               const TensorView& slots, const TensorView& selected,
+                               const TensorView& counts, float scale, const TensorView& workspace) {
+  constexpr const char* kName = "attention_prefill_f16kv";
+  COOKILLM_RETURN_IF_ERROR(check_tensor(backend, k_cache, kName, "k_cache", DType::kF16, 4));
+  COOKILLM_RETURN_IF_ERROR(check_tensor(backend, v_cache, kName, "v_cache", DType::kF16, 4));
+  COOKILLM_RETURN_IF_ERROR(
+      check_prefill(backend, out, q, k_cache, v_cache, slots, selected, counts, workspace, kName));
+  COOKILLM_RETURN_IF_ERROR(check_shape(
+      k_cache, Dims({k_cache.shape()[0], k_cache.shape()[1], k_cache.shape()[2], q.shape()[2]}),
+      kName, "k_cache"));
 #if COOKILLM_WITH_CUDA
   return cuda::attention_prefill_f16kv(static_cast<CudaBackend&>(backend), out, q, k_cache, v_cache,
                                        slots, selected, counts, scale, workspace);
+#else
+  (void)scale;
+  return unsupported(kName, backend);
+#endif
+}
+
+Status attention_prefill_q4kv(Backend& backend, const TensorView& out, const TensorView& q,
+                              const TensorView& k_cache, const TensorView& v_cache,
+                              const TensorView& slots, const TensorView& selected,
+                              const TensorView& counts, float scale, const TensorView& workspace) {
+  constexpr const char* kName = "attention_prefill_q4kv";
+  COOKILLM_RETURN_IF_ERROR(check_tensor(backend, k_cache, kName, "k_cache", DType::kU8, 4));
+  COOKILLM_RETURN_IF_ERROR(check_tensor(backend, v_cache, kName, "v_cache", DType::kU8, 4));
+  COOKILLM_RETURN_IF_ERROR(
+      check_prefill(backend, out, q, k_cache, v_cache, slots, selected, counts, workspace, kName));
+  COOKILLM_RETURN_IF_ERROR(check_shape(
+      k_cache,
+      Dims({k_cache.shape()[0], k_cache.shape()[1], k_cache.shape()[2], q4_0_bytes(q.shape()[2])}),
+      kName, "k_cache"));
+#if COOKILLM_WITH_CUDA
+  return cuda::attention_prefill_q4kv(static_cast<CudaBackend&>(backend), out, q, k_cache, v_cache,
+                                      slots, selected, counts, scale, workspace);
 #else
   (void)scale;
   return unsupported(kName, backend);

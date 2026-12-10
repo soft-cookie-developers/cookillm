@@ -117,11 +117,12 @@ Result<Model> load_model(Backend& backend, DeviceArena& weights, const GgufCheck
   return model;
 }
 
-std::size_t cache_bytes(const Config& config, std::int64_t slots, std::int64_t capacity) {
+std::size_t cache_bytes(const Config& config, std::int64_t slots, std::int64_t capacity,
+                        KvFormat format) {
   std::size_t total = 0;
   for (const bool recurrent : config.recurrent) {
     total += recurrent ? deltanet_state_bytes(config, slots)
-                       : attention_cache_bytes(config, slots, capacity);
+                       : attention_cache_bytes(config, slots, capacity, format);
   }
   if (config.ngram.layer >= 0) {
     total += ngram_state_bytes(config, slots);
@@ -130,7 +131,7 @@ std::size_t cache_bytes(const Config& config, std::int64_t slots, std::int64_t c
 }
 
 Result<Cache> create_cache(Backend& backend, DeviceArena& arena, const Config& config,
-                           std::int64_t slots, std::int64_t capacity) {
+                           std::int64_t slots, std::int64_t capacity, KvFormat format) {
   if (slots <= 0 || capacity <= 0) {
     return invalid("a cache needs at least one slot and one position");
   }
@@ -145,8 +146,8 @@ Result<Cache> create_cache(Backend& backend, DeviceArena& arena, const Config& c
       cache.attention.emplace_back();
     } else {
       AttentionCache kv;
-      COOKILLM_ASSIGN_OR_RETURN(kv,
-                                create_attention_cache(backend, arena, config, slots, capacity));
+      COOKILLM_ASSIGN_OR_RETURN(
+          kv, create_attention_cache(backend, arena, config, slots, capacity, format));
       cache.attention.emplace_back(kv);
       cache.deltanet.emplace_back();
     }

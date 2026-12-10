@@ -20,8 +20,10 @@
 #include "kernels/gated_delta_f32.hpp"
 #include "kernels/ggml_matvec.hpp"
 #include "kernels/hyper_connection.hpp"
+#include "kernels/kv_q4_0.hpp"
 #include "kernels/moe_routing.hpp"
 #include "kernels/ngram_embedding.hpp"
+#include "kernels/q4_0.hpp"
 #include "kernels/row_gather.hpp"
 
 #include <algorithm>
@@ -500,6 +502,65 @@ TEST_F(Qwen4KernelsGpu, AttentionOverTwoSlotsOfDifferentLengths) {
                                        1.0f / 16.0f, device(workspace))
                     .is_ok());
     expect_close(out, 64.0f);
+  }
+}
+
+// The q4_0 cache: the turned and rounded heads must be the host's bytes, and attention over them
+// the host's within a few ulps, as for the f16 cache.
+TEST_F(Qwen4KernelsGpu, Q4CacheAttentionOverTwoSlots) {
+  const std::int64_t slots_count = 2, capacity = 48, heads = 16, kv_heads = 2, d = 256;
+  const Dims cache_shape({slots_count, capacity, kv_heads, q4_0_bytes(d)});
+  const std::vector<std::uint8_t> empty(static_cast<std::size_t>(cache_shape.product()), 0);
+  Buffer k_cache = make(DType::kU8, cache_shape, empty);
+  Buffer v_cache = make(DType::kU8, cache_shape, empty);
+  Buffer slots = ints({1, 0});
+  for (std::int32_t step = 0; step < 40; ++step) {
+    Buffer positions = ints({step, std::max(0, step - 7)});
+    Buffer k = random({2, kv_heads, d}, 100 + step, 2.0f);
+    Buffer projected = random({2, 3 * kv_heads * d}, 200 + step);
+    const Dims v_shape({2, kv_heads, d});
+    const Dims v_strides({3 * kv_heads * d, d, 1});
+    ASSERT_TRUE(write_kv_q4_0(cpu_, host(k_cache), host(v_cache), host(k),
+                              host_strided(projected, kv_heads * d, v_shape, v_strides),
+                              host(slots), host(positions))
+                    .is_ok());
+    ASSERT_TRUE(write_kv_q4_0(gpu_, device(k_cache), device(v_cache), device(k),
+                              device_strided(projected, kv_heads * d, v_shape, v_strides),
+                              device(slots), device(positions))
+                    .is_ok());
+    if (step % 13 != 12) {
+      continue;
+    }
+    expect_equal<std::uint8_t>(k_cache);
+    expect_equal<std::uint8_t>(v_cache);
+    Buffer q = random({2, heads, d}, 300 + step, 2.0f);
+    Buffer out = zeros({2, heads, d});
+    Buffer workspace = bytes(attention_decode_workspace_bytes(2, heads, d));
+    ASSERT_TRUE(attention_decode_q4kv(cpu_, host(out), host(q), host(k_cache), host(v_cache),
+                                      host(slots), host(positions), 1.0f / 16.0f, host(workspace))
+                    .is_ok());
+    ASSERT_TRUE(attention_decode_q4kv(gpu_, device(out), device(q), device(k_cache),
+                                      device(v_cache), device(slots), device(positions),
+                                      1.0f / 16.0f, device(workspace))
+                    .is_ok());
+    expect_close(out, 64.0f);
+  }
+}
+
+// Turning heads in blocks of 64 and of the whole 256-value head; turning twice gives the input
+// back.
+TEST_F(Qwen4KernelsGpu, RotateHeadsInBlocks) {
+  for (const std::int64_t block : {std::int64_t{64}, key_rotation_block(256)}) {
+    Buffer x = random({3, 16, 256}, 7, 3.0f);
+    const std::vector<float> before = host_values<float>(x);
+    ASSERT_TRUE(rotate_heads_f32(cpu_, host(x), block).is_ok());
+    ASSERT_TRUE(rotate_heads_f32(gpu_, device(x), block).is_ok());
+    expect_equal<float>(x);
+    ASSERT_TRUE(rotate_heads_f32(cpu_, host(x), block).is_ok());
+    const std::vector<float> back = host_values<float>(x);
+    for (std::size_t i = 0; i < before.size(); ++i) {
+      ASSERT_NEAR(back[i], before[i], 1e-5f * 16.0f) << "at " << i;
+    }
   }
 }
 

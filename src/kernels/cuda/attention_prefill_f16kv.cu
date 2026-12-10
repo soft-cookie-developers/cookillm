@@ -7,17 +7,18 @@
 // tile's 8 tokens times the head's 8 query heads, row = token * 8 + head; warp w holds rows
 // 16 w to 16 w + 15, tokens 2 w and 2 w + 1. q is rounded to float16 once and kept in registers
 // as the A operand of every product. For each chunk of 32 listed cells the block gathers their
-// keys, then their values, into shared memory with cp.async (the gather is the only code that
-// reads the cache), computes the 16 x 32 scores of each warp on tensor cores with float32 sums,
-// sets the scores of cells a row's token did not choose to -inf, and runs an online softmax in
-// base 2. Each weight is rounded to float16 for the product with the values, and the row's sum of
-// weights is taken over the rounded weights, so the result is a weighted mean of the values with
-// weights that sum to one up to the float32 sums.
+// keys, then their values, into shared memory (the gather, a Cells type, is the only code that
+// reads the cache and the one that knows its format), computes the 16 x 32 scores of each warp on
+// tensor cores with float32 sums, sets the scores of cells a row's token did not choose to -inf,
+// and runs an online softmax in base 2. Each weight is rounded to float16 for the product with the
+// values, and the row's sum of weights is taken over the rounded weights, so the result is a
+// weighted mean of the values with weights that sum to one up to the float32 sums.
 
 #include "core/cuda_check.hpp"
 #include "kernels/attention_prefill_f16kv.hpp"
 #include "kernels/cuda/attention_prefill_f16kv.hpp"
 #include "kernels/cuda/mma_sm80.cuh"
+#include "kernels/q4_0.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -202,25 +203,80 @@ __device__ inline void stage_entries(std::uint32_t* entries, const std::uint32_t
   }
 }
 
-// Gathers the keys or values of a chunk's cells, `entries` in shared memory, into `tile`
-// ([kChunk][kDim], swizzled): 16 bytes per copy, kChunk * kRowChunks copies spread over the block.
-__device__ inline void gather_chunk(__half* tile, const __half* cache, std::int64_t cell_stride,
-                                    const std::uint32_t* entries) {
-  constexpr int kCopies = kChunk * kRowChunks / kThreads;
-#pragma unroll
-  for (int j = 0; j < kCopies; ++j) {
-    const int i = static_cast<int>(threadIdx.x) + j * kThreads;
-    const int cell = i / kRowChunks;
-    const int piece = i % kRowChunks;
-    const std::uint32_t entry = entries[cell];
-    const __half* src =
-        cache + static_cast<std::int64_t>(entry & kCellMask) * cell_stride + piece * 8;
-    cp_async_16(tile + swizzled(cell, piece), src);
-  }
-}
+// The cells of an f16 cache [slots, capacity, kv_heads, kDim]: one key/value head of one slot,
+// read with cp.async.
+struct F16Cells {
+  const __half* data;
+  int kv_heads;
 
+  __device__ F16Cells of(std::int64_t slot, std::int64_t capacity, int group) const {
+    return {data + (slot * capacity * kv_heads + group) * kDim, kv_heads};
+  }
+
+  // Gathers the heads of a chunk's cells, `entries` in shared memory, into `tile`
+  // ([kChunk][kDim], swizzled): 16 bytes per copy, kChunk * kRowChunks copies over the block.
+  __device__ void gather(__half* tile, const std::uint32_t* entries) const {
+    constexpr int kCopies = kChunk * kRowChunks / kThreads;
+    const std::int64_t cell_stride = static_cast<std::int64_t>(kv_heads) * kDim;
+#pragma unroll
+    for (int j = 0; j < kCopies; ++j) {
+      const int i = static_cast<int>(threadIdx.x) + j * kThreads;
+      const int cell = i / kRowChunks;
+      const int piece = i % kRowChunks;
+      const __half* src =
+          data + static_cast<std::int64_t>(entries[cell] & kCellMask) * cell_stride + piece * 8;
+      cp_async_16(tile + swizzled(cell, piece), src);
+    }
+  }
+};
+
+// The cells of a q4_0 cache [slots, capacity, kv_heads, q4_0_bytes(kDim)] (kernels/q4_0.hpp),
+// dequantized to float16 as they are gathered: a piece of 8 values of block b is the low or high
+// nibbles of 8 of its bytes, each (q - 8) * d rounded once to float16, as llama.cpp's conversion
+// of a q4_0 cache to float16 rounds it. The loads are plain, so they finish before the gather
+// returns.
+struct Q4Cells {
+  const std::uint8_t* data;
+  int kv_heads;
+
+  static constexpr std::int64_t kHeadBytes = q4_0_bytes(kDim);
+
+  __device__ Q4Cells of(std::int64_t slot, std::int64_t capacity, int group) const {
+    return {data + (slot * capacity * kv_heads + group) * kHeadBytes, kv_heads};
+  }
+
+  __device__ void gather(__half* tile, const std::uint32_t* entries) const {
+    constexpr int kCopies = kChunk * kRowChunks / kThreads;
+    const std::int64_t cell_stride = static_cast<std::int64_t>(kv_heads) * kHeadBytes;
+#pragma unroll
+    for (int j = 0; j < kCopies; ++j) {
+      const int i = static_cast<int>(threadIdx.x) + j * kThreads;
+      const int cell = i / kRowChunks;
+      const int piece = i % kRowChunks;
+      const int part = piece % 4;
+      const std::uint8_t* block =
+          data + static_cast<std::int64_t>(entries[cell] & kCellMask) * cell_stride +
+          piece / 4 * kQ4_0BlockBytes;
+      const float d = __half2float(*reinterpret_cast<const __half*>(block));
+      const auto* bytes = reinterpret_cast<const std::uint16_t*>(block + 2 + (part % 2) * 8);
+      const int shift = (part / 2) * 4;
+      std::uint32_t packed[4];
+#pragma unroll
+      for (int w = 0; w < 4; ++w) {
+        const std::uint16_t two = bytes[w];
+        const int q0 = ((two & 0xFF) >> shift) & 0xF;
+        const int q1 = ((two >> 8) >> shift) & 0xF;
+        packed[w] = pack_half2(static_cast<float>(q0 - 8) * d, static_cast<float>(q1 - 8) * d);
+      }
+      *reinterpret_cast<uint4*>(tile + swizzled(cell, piece)) =
+          make_uint4(packed[0], packed[1], packed[2], packed[3]);
+    }
+  }
+};
+
+template <typename Cells>
 __global__ void __launch_bounds__(kThreads, 2)
-    attention_kernel(float* out, const float* q, const __half* k_cache, const __half* v_cache,
+    attention_kernel(float* out, const float* q, Cells k_cache, Cells v_cache,
                      const std::int32_t* slots, const std::uint32_t* lists,
                      const std::int32_t* list_counts, int n, int heads, int kv_heads,
                      std::int64_t slot_count, std::int64_t capacity, std::int64_t list_cap,
@@ -269,11 +325,8 @@ __global__ void __launch_bounds__(kThreads, 2)
   const bool slot_ok = slot >= 0 && slot < slot_count;
   const std::uint32_t* list = lists + static_cast<std::int64_t>(tile) * list_cap;
   const int chunks = slot_ok ? (list_counts[tile] + kChunk - 1) / kChunk : 0;
-  const std::int64_t cell_stride = static_cast<std::int64_t>(kv_heads) * kDim;
-  const std::int64_t origin =
-      (static_cast<std::int64_t>(slot_ok ? slot : 0) * capacity * kv_heads + group) * kDim;
-  const __half* k_base = k_cache + origin;
-  const __half* v_base = v_cache + origin;
+  const Cells k_cells = k_cache.of(slot_ok ? slot : 0, capacity, group);
+  const Cells v_cells = v_cache.of(slot_ok ? slot : 0, capacity, group);
   // This thread's rows: token 2 warp (head g) and token 2 warp + 1 (head g).
   const unsigned bit_low = 1u << (kCellBits + 2 * warp);
   const unsigned bit_high = 1u << (kCellBits + 2 * warp + 1);
@@ -295,13 +348,13 @@ __global__ void __launch_bounds__(kThreads, 2)
   cp_async_wait<0>();
   __syncthreads();
   if (chunks > 0) {
-    gather_chunk(k_tile, k_base, cell_stride, staged[0]);
+    k_cells.gather(k_tile, staged[0]);
   }
   stage_entries(staged[1], list, 1, chunks);
   cp_async_commit();
   for (int chunk = 0; chunk < chunks; ++chunk) {
     const std::uint32_t* entries = staged[chunk % 2];
-    gather_chunk(v_tile, v_base, cell_stride, entries);
+    v_cells.gather(v_tile, entries);
     cp_async_commit();
     cp_async_wait<1>();
     __syncthreads();
@@ -381,7 +434,7 @@ __global__ void __launch_bounds__(kThreads, 2)
 
     __syncthreads();
     if (chunk + 1 < chunks) {
-      gather_chunk(k_tile, k_base, cell_stride, staged[(chunk + 1) % 2]);
+      k_cells.gather(k_tile, staged[(chunk + 1) % 2]);
     }
     stage_entries(staged[chunk % 2], list, chunk + 2, chunks);
     cp_async_commit();
@@ -448,10 +501,13 @@ std::int64_t attention_prefill_workspace_bytes(std::int64_t n, std::int64_t widt
          aligned(tiles * static_cast<std::int64_t>(sizeof(std::int32_t)));
 }
 
-Status attention_prefill_f16kv(CudaBackend& backend, const TensorView& out, const TensorView& q,
-                               const TensorView& k_cache, const TensorView& v_cache,
-                               const TensorView& slots, const TensorView& selected,
-                               const TensorView& counts, float scale, const TensorView& workspace) {
+namespace {
+
+template <typename Cells>
+Status launch_prefill(CudaBackend& backend, const TensorView& out, const TensorView& q,
+                      Cells k_cells, Cells v_cells, const TensorView& k_cache,
+                      const TensorView& slots, const TensorView& selected, const TensorView& counts,
+                      float scale, const TensorView& workspace) {
   const std::int64_t n = q.shape()[0];
   const std::int64_t heads = q.shape()[1];
   const std::int64_t slot_count = k_cache.shape()[0];
@@ -473,14 +529,37 @@ Status attention_prefill_f16kv(CudaBackend& backend, const TensorView& out, cons
 
   const float scale_log2 = static_cast<float>(static_cast<double>(scale) * kLog2E);
   const dim3 grid(static_cast<unsigned>(tiles), static_cast<unsigned>(kv_heads));
-  attention_kernel<<<grid, kThreads, 0, backend.stream()>>>(
-      static_cast<float*>(out.data()), static_cast<const float*>(q.data()),
-      static_cast<const __half*>(k_cache.data()), static_cast<const __half*>(v_cache.data()),
+  attention_kernel<Cells><<<grid, kThreads, 0, backend.stream()>>>(
+      static_cast<float*>(out.data()), static_cast<const float*>(q.data()), k_cells, v_cells,
       static_cast<const std::int32_t*>(slots.data()), lists, list_counts, static_cast<int>(n),
       static_cast<int>(heads), static_cast<int>(kv_heads), slot_count, capacity, list_cap,
       scale_log2);
   COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
   return Status::ok();
+}
+
+} // namespace
+
+Status attention_prefill_f16kv(CudaBackend& backend, const TensorView& out, const TensorView& q,
+                               const TensorView& k_cache, const TensorView& v_cache,
+                               const TensorView& slots, const TensorView& selected,
+                               const TensorView& counts, float scale, const TensorView& workspace) {
+  const auto kv_heads = static_cast<int>(k_cache.shape()[2]);
+  return launch_prefill(backend, out, q,
+                        F16Cells{static_cast<const __half*>(k_cache.data()), kv_heads},
+                        F16Cells{static_cast<const __half*>(v_cache.data()), kv_heads}, k_cache,
+                        slots, selected, counts, scale, workspace);
+}
+
+Status attention_prefill_q4kv(CudaBackend& backend, const TensorView& out, const TensorView& q,
+                              const TensorView& k_cache, const TensorView& v_cache,
+                              const TensorView& slots, const TensorView& selected,
+                              const TensorView& counts, float scale, const TensorView& workspace) {
+  const auto kv_heads = static_cast<int>(k_cache.shape()[2]);
+  return launch_prefill(backend, out, q,
+                        Q4Cells{static_cast<const std::uint8_t*>(k_cache.data()), kv_heads},
+                        Q4Cells{static_cast<const std::uint8_t*>(v_cache.data()), kv_heads},
+                        k_cache, slots, selected, counts, scale, workspace);
 }
 
 } // namespace cookillm::cuda

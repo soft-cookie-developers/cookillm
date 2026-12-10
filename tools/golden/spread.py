@@ -103,12 +103,14 @@ def grid_steps(delta):
     return round(delta / GRID_NATS)
 
 
-def within_spread(engine, vllm):
-    """The bar: at each of p50, p90, p99 and max, the engine fails only if it lands a whole grid
-    step past vLLM's own spread, that is, if its value rounds to more 1/16-nat steps than vLLM's.
+def within_spread(engine, vllm, keys=(*QUANTILES, "max")):
+    """At each of `keys`, whether the engine stays within vLLM's own spread: it is outside only if
+    it lands a whole grid step past it, that is, if its value rounds to more 1/16-nat steps than
+    vLLM's. The bar judges QUANTILES; the max is a single position, which a second vLLM backend
+    misses on its own, so it is reported and not judged.
 
     vLLM's logits are bf16, so its log probabilities, and every delta from them, sit on the grid
     plus an offset of about 1e-4 nats from the log-sum-exp. Comparing raw values would decide a
     percentile that lands on the same step on both sides by that offset alone.
     """
-    return {key: grid_steps(engine[key]) <= grid_steps(vllm[key]) for key in (*QUANTILES, "max")}
+    return {key: grid_steps(engine[key]) <= grid_steps(vllm[key]) for key in keys}

@@ -1,5 +1,6 @@
 #include "options.hpp"
 
+#include "../common/loaded_qwen4.hpp"
 #include "../common/token_ids.hpp"
 
 #include <charconv>
@@ -46,6 +47,7 @@ const char* usage() {
          "  --top <k>            tokens printed per position (default 64)\n"
          "  --step-tokens <n>    Qwen4: tokens per step, at least 2; the prompt goes to each\n"
          "                       sequence in runs of n / 2 (default 8)\n"
+         "  --kv f16|q4_0        Qwen4: the attention cache format (default f16)\n"
          "  --device cuda|host   where to run (default cuda)\n";
 }
 
@@ -55,7 +57,7 @@ Result<Options> parse_options(int argc, const char* const* argv) {
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
     const bool takes_value = arg == "--ids-file" || arg == "--prompt-tokens" || arg == "--top" ||
-                             arg == "--device" || arg == "--step-tokens";
+                             arg == "--device" || arg == "--step-tokens" || arg == "--kv";
     if (takes_value && i + 1 >= argc) {
       return Status(StatusCode::kInvalidArgument, std::string(arg) + ": needs a value");
     }
@@ -76,6 +78,12 @@ Result<Options> parse_options(int argc, const char* const* argv) {
       if (options.step_tokens < 2) {
         return bad(arg, value);
       }
+    } else if (arg == "--kv") {
+      Result<qwen4::KvFormat> kv = apps::parse_kv_format(value);
+      if (!kv.is_ok()) {
+        return bad(arg, value);
+      }
+      options.kv = kv.value();
     } else if (arg == "--device") {
       Result<apps::DeviceChoice> device = apps::parse_device(value);
       if (!device.is_ok()) {

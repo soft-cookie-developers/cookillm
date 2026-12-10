@@ -36,7 +36,7 @@ Result<TensorView> first_rows(const TensorView& view, std::int64_t n) {
 
 std::size_t Qwen4Session::memory_bytes(const Backend& backend, const qwen4::Model& model,
                                        const Qwen4Limits& limits) {
-  return qwen4::cache_bytes(model.config, limits.max_seqs, limits.max_tokens) +
+  return qwen4::cache_bytes(model.config, limits.max_seqs, limits.max_tokens, limits.kv) +
          qwen4::scratch_bytes(backend, model, limits.max_step_tokens, limits.max_tokens) +
          io_bytes(model, limits);
 }
@@ -51,12 +51,14 @@ Result<Qwen4Session> Qwen4Session::create(Backend& backend, const qwen4::Model& 
                    std::to_string(limits.max_step_tokens) + " is below max_seqs " +
                    std::to_string(limits.max_seqs));
   }
-  Result<DeviceArena> cache_arena = DeviceArena::create(
-      backend.allocator(), qwen4::cache_bytes(model.config, limits.max_seqs, limits.max_tokens));
+  Result<DeviceArena> cache_arena =
+      DeviceArena::create(backend.allocator(), qwen4::cache_bytes(model.config, limits.max_seqs,
+                                                                  limits.max_tokens, limits.kv));
   COOKILLM_RETURN_IF_ERROR(cache_arena.status());
   qwen4::Cache cache;
-  COOKILLM_ASSIGN_OR_RETURN(cache, qwen4::create_cache(backend, cache_arena.value(), model.config,
-                                                       limits.max_seqs, limits.max_tokens));
+  COOKILLM_ASSIGN_OR_RETURN(cache,
+                            qwen4::create_cache(backend, cache_arena.value(), model.config,
+                                                limits.max_seqs, limits.max_tokens, limits.kv));
   Result<DeviceArena> io_arena = DeviceArena::create(backend.allocator(), io_bytes(model, limits));
   COOKILLM_RETURN_IF_ERROR(io_arena.status());
   qwen4::StepInputs inputs;

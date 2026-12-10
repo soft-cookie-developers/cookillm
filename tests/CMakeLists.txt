@@ -78,6 +78,7 @@ add_executable(cookillm_kernel_tests
   kernels/int8_linear_test.cpp
   kernels/qsa_indexer_test.cpp
   kernels/qwen4_kernels_test.cpp
+  kernels/kv_q4_0_test.cpp
   model/qwen4_linear_test.cpp
   model/qwen4_step_test.cpp
   model/weights_test.cpp

@@ -4,6 +4,7 @@
 
 #include "../common/device.hpp"
 #include "core/status.hpp"
+#include "model/qwen4/attention.hpp"
 #include "runtime/sampler.hpp"
 
 #include <cstdint>
@@ -19,6 +20,11 @@ struct Options {
   SamplingParams sampling;
   apps::DeviceChoice device = apps::DeviceChoice::kCuda;
   bool ignore_eos = false;
+  // Qwen4: tokens per step of the prompt, the attention cache format, and the window: tokens the
+  // cache holds, at least the prompt and the new tokens (0 for just that).
+  int step_tokens = 8;
+  qwen4::KvFormat kv = qwen4::KvFormat::kF16;
+  int context = 0;
 };
 
 // The usage text.

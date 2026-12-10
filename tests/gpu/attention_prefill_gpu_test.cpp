@@ -11,12 +11,14 @@
 #include "core/half.hpp"
 #include "kernels/attention_prefill_f16kv.hpp"
 #include "kernels/attention_prefill_ggml.hpp"
+#include "kernels/q4_0.hpp"
 #include "support/sparse_attention_ref.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -285,6 +287,68 @@ TEST_F(AttentionPrefillGpuTest, WithinTheRoundingBoundAndNoFurtherThanLlamaCpp) 
     std::printf("  %s: largest error %.3f of its bound, largest bound %.3g, rms error %.3g "
                 "(llama.cpp %.3g)\n",
                 describe(c).c_str(), worst, largest_bound, rms, rms_ggml);
+  }
+}
+
+// Over a q4_0 cache the kernel reads each listed cell as its float16 dequantization, so it gives
+// exactly what it gives over a float16 cache holding those values. The other slot's blocks scale
+// NaN, so a read of the wrong slot shows.
+TEST_F(AttentionPrefillGpuTest, Q4CacheReadsAsItsFloat16Values) {
+  for (const Case& c : {Case{0, 100, 4096, 1}, Case{3072, 1024, 4096, 1}}) {
+    SCOPED_TRACE(describe(c));
+    const Host host = make(c);
+    OnDevice dev = upload_case(c, host);
+    const std::int64_t head_bytes = q4_0_bytes(kDim);
+    const std::size_t slot_cells = static_cast<std::size_t>(c.capacity * kKvHeads);
+    std::mt19937 random(17);
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::normal_distribution<float> scale(0.0f, 0.3f);
+    std::vector<std::uint8_t> k4(slot_cells * kSlots * static_cast<std::size_t>(head_bytes));
+    std::vector<std::uint8_t> v4(k4.size());
+    std::vector<std::uint16_t> k16(slot_cells * kSlots * kDim, 0x7e00);
+    std::vector<std::uint16_t> v16(k16.size(), 0x7e00);
+    for (std::size_t s = 0; s < static_cast<std::size_t>(kSlots); ++s) {
+      for (std::size_t cell = 0; cell < slot_cells; ++cell) {
+        for (std::int64_t b = 0; b < kDim / kQ4_0BlockValues; ++b) {
+          for (auto* pair : {&k4, &v4}) {
+            std::uint8_t* block = pair->data() + ((s * slot_cells + cell) * head_bytes +
+                                                  static_cast<std::size_t>(b * kQ4_0BlockBytes));
+            const std::uint16_t d =
+                s == static_cast<std::size_t>(kSlot) ? float_to_f16_bits(scale(random)) : 0x7e00;
+            std::memcpy(block, &d, 2);
+            for (int j = 0; j < 16; ++j) {
+              block[2 + j] = static_cast<std::uint8_t>(byte(random));
+            }
+            auto& half = pair == &k4 ? k16 : v16;
+            for (int j = 0; j < 32; ++j) {
+              const int q = (block[2 + j % 16] >> (4 * (j / 16))) & 0xF;
+              half[(s * slot_cells + cell) * kDim + static_cast<std::size_t>(b * 32 + j)] =
+                  float_to_f16_bits(static_cast<float>(q - 8) * f16_bits_to_float(d));
+            }
+          }
+        }
+      }
+    }
+    const Dims cache16({kSlots, c.capacity, kKvHeads, kDim});
+    const Dims cache4({kSlots, c.capacity, kKvHeads, head_bytes});
+    dev.k = upload(k16, DType::kF16, cache16);
+    dev.v = upload(v16, DType::kF16, cache16);
+    const TensorView k_q4 = upload(k4, DType::kU8, cache4);
+    const TensorView v_q4 = upload(v4, DType::kU8, cache4);
+    Status status = run(c, dev, dev.slots);
+    ASSERT_TRUE(status.is_ok()) << status.to_string();
+    const std::int64_t bytes = attention_prefill_workspace_bytes(cuda_, c.n, kWidth, c.capacity);
+    const TensorView workspace = zeros(DType::kU8, Dims({bytes}), bytes);
+    status = attention_prefill_q4kv(cuda_, dev.out_ggml, dev.q, k_q4, v_q4, dev.slots, dev.selected,
+                                    dev.counts, kScale, workspace);
+    ASSERT_TRUE(status.is_ok()) << status.to_string();
+    const std::vector<float> want = download(dev.out);
+    const std::vector<float> got = download(dev.out_ggml);
+    for (std::size_t i = 0; i < want.size(); ++i) {
+      ASSERT_FALSE(std::isnan(want[i])) << "at " << i;
+      ASSERT_EQ(std::memcmp(&got[i], &want[i], sizeof(float)), 0)
+          << "at " << i << ": " << got[i] << " and " << want[i];
+    }
   }
 }
 

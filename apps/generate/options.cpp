@@ -1,5 +1,6 @@
 #include "options.hpp"
 
+#include "../common/loaded_qwen4.hpp"
 #include "../common/token_ids.hpp"
 
 #include <charconv>
@@ -47,6 +48,9 @@ const char* usage() {
          "  --top-p <p>          in (0, 1] (default 1)\n"
          "  --seed <s>           for sampling (default 0)\n"
          "  --device cuda|host   where to run (default cuda)\n"
+         "  --step-tokens <n>    Qwen4: prompt tokens per step (default 8)\n"
+         "  --kv f16|q4_0        Qwen4: the attention cache format (default f16)\n"
+         "  --context <n>        Qwen4: tokens the cache holds (default the prompt and --max-new)\n"
          "  --ignore-eos         keep going past the end-of-sequence tokens\n";
 }
 
@@ -57,7 +61,8 @@ Result<Options> parse_options(int argc, const char* const* argv) {
     const std::string_view arg = argv[i];
     const bool takes_value = arg == "--prompt-ids" || arg == "--prompt-file" ||
                              arg == "--max-new" || arg == "--temperature" || arg == "--top-p" ||
-                             arg == "--seed" || arg == "--device";
+                             arg == "--seed" || arg == "--device" || arg == "--step-tokens" ||
+                             arg == "--kv" || arg == "--context";
     if (takes_value && i + 1 >= argc) {
       return Status(StatusCode::kInvalidArgument, std::string(arg) + ": needs a value");
     }
@@ -86,6 +91,22 @@ Result<Options> parse_options(int argc, const char* const* argv) {
         return bad(arg, value);
       }
       options.device = device.value();
+    } else if (arg == "--step-tokens") {
+      COOKILLM_ASSIGN_OR_RETURN(options.step_tokens, parse_number<int>(arg, value));
+      if (options.step_tokens <= 0) {
+        return bad(arg, value);
+      }
+    } else if (arg == "--kv") {
+      Result<qwen4::KvFormat> kv = apps::parse_kv_format(value);
+      if (!kv.is_ok()) {
+        return bad(arg, value);
+      }
+      options.kv = kv.value();
+    } else if (arg == "--context") {
+      COOKILLM_ASSIGN_OR_RETURN(options.context, parse_number<int>(arg, value));
+      if (options.context < 0) {
+        return bad(arg, value);
+      }
     } else if (arg == "--ignore-eos") {
       options.ignore_eos = true;
     } else if (arg.starts_with("-") || !options.model_dir.empty()) {

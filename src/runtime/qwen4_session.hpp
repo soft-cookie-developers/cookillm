@@ -30,6 +30,7 @@ struct Qwen4Limits {
   int max_seqs = 1;        // sequences at once, each with its own cache slot
   int max_tokens = 2048;   // tokens per sequence, prompt included
   int max_step_tokens = 8; // tokens in one step, across its sequences; at least max_seqs
+  qwen4::KvFormat kv = qwen4::KvFormat::kF16; // how the attention caches hold their values
 };
 
 class Qwen4Session {

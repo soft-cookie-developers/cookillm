@@ -71,10 +71,11 @@ struct Cache {
   std::int64_t capacity = 0;
 };
 
-std::size_t cache_bytes(const Config& config, std::int64_t slots, std::int64_t capacity);
+std::size_t cache_bytes(const Config& config, std::int64_t slots, std::int64_t capacity,
+                        KvFormat format);
 
 Result<Cache> create_cache(Backend& backend, DeviceArena& arena, const Config& config,
-                           std::int64_t slots, std::int64_t capacity);
+                           std::int64_t slots, std::int64_t capacity, KvFormat format);
 
 // Clears the state of `slot`, so a new sequence there starts from an empty history. Attention
 // positions need no clearing: a sequence reads only what it wrote.
