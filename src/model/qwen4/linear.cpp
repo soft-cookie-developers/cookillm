@@ -1,6 +1,7 @@
 #include "model/qwen4/linear.hpp"
 
 #include "core/half.hpp"
+#include "kernels/f32_activation.hpp"
 #include "kernels/f32_linear.hpp"
 #include "kernels/ggml_matvec.hpp"
 
@@ -173,6 +174,46 @@ Status linear(Backend& backend, DeviceArena& scratch, const TensorView& out, con
 Status expert_linear(Backend& backend, const TensorView& out, const TensorView& q8,
                      const TensorView& ids, const ExpertMatrices& experts) {
   return ggml_matvec_experts(backend, out, experts.data, experts.type, q8, ids);
+}
+
+Status swiglu_linear(Backend& backend, DeviceArena& scratch, const TensorView& out,
+                     const TensorView& in, const Matrix& gate, const Matrix& up,
+                     const TensorView& q8) {
+  const DeviceArena::Mark before = scratch.mark();
+  const Status status = [&]() -> Status {
+    if (gate.quantized() && up.type == gate.type) {
+      TensorView activations = q8;
+      if (activations.rank() == 0) {
+        COOKILLM_ASSIGN_OR_RETURN(activations, quantize(backend, scratch, in));
+      }
+      return ggml_matvec_glu(backend, out, gate.data, up.data, gate.type, activations);
+    }
+    TensorView up_out;
+    COOKILLM_ASSIGN_OR_RETURN(up_out, allocate(backend, scratch, DType::kF32, out.shape()));
+    COOKILLM_RETURN_IF_ERROR(linear(backend, scratch, out, in, gate, q8));
+    COOKILLM_RETURN_IF_ERROR(linear(backend, scratch, up_out, in, up, q8));
+    return swiglu_f32(backend, out, out, up_out);
+  }();
+  COOKILLM_RETURN_IF_ERROR(scratch.release_to(before));
+  return status;
+}
+
+Status expert_swiglu_linear(Backend& backend, DeviceArena& scratch, const TensorView& out,
+                            const TensorView& q8, const TensorView& ids, const ExpertMatrices& gate,
+                            const ExpertMatrices& up) {
+  if (up.type == gate.type) {
+    return ggml_matvec_experts_glu(backend, out, gate.data, up.data, gate.type, q8, ids);
+  }
+  const DeviceArena::Mark before = scratch.mark();
+  const Status status = [&]() -> Status {
+    TensorView up_out;
+    COOKILLM_ASSIGN_OR_RETURN(up_out, allocate(backend, scratch, DType::kF32, out.shape()));
+    COOKILLM_RETURN_IF_ERROR(expert_linear(backend, out, q8, ids, gate));
+    COOKILLM_RETURN_IF_ERROR(expert_linear(backend, up_out, q8, ids, up));
+    return swiglu_f32(backend, out, out, up_out);
+  }();
+  COOKILLM_RETURN_IF_ERROR(scratch.release_to(before));
+  return status;
 }
 
 } // namespace cookillm::qwen4

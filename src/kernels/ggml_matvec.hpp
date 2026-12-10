@@ -48,6 +48,17 @@ int ggml_matvec_max_cols(GgmlType type, std::int64_t cols);
 Status ggml_matvec(Backend& backend, const TensorView& out, const TensorView& weights,
                    GgmlType type, const TensorView& in);
 
+// out = up * silu(gate), where gate and up are ggml_matvec's products of the same activations with
+// `gate` and `up`, two weight matrices of the same shape: the first half of a SwiGLU feed-forward.
+// On CUDA this is llama.cpp's fused kernel for one column and equals its separate products and
+// SwiGLU for more, bit for bit.
+//
+//   gate, up  U8  [rows, row_bytes]
+//   in        U8  [n, cols / 32 * 36]
+//   out       F32 [n, rows]
+Status ggml_matvec_glu(Backend& backend, const TensorView& out, const TensorView& gate,
+                       const TensorView& up, GgmlType type, const TensorView& in);
+
 // The most tokens ggml_matvec_experts takes for weights of `type`.
 int ggml_matvec_experts_max_tokens(GgmlType type);
 
@@ -64,5 +75,15 @@ int ggml_matvec_experts_max_tokens(GgmlType type);
 // `experts`: they live on the device.
 Status ggml_matvec_experts(Backend& backend, const TensorView& out, const TensorView& weights,
                            GgmlType type, const TensorView& in, const TensorView& ids);
+
+// out[t][s] = up * silu(gate) of the experts ids[t][s] chooses, as ggml_matvec_glu does for
+// ggml_matvec_experts: llama.cpp's fused expert kernels, bit for bit. Zeros where ids[t][s] is
+// negative.
+//
+//   gate, up  U8  [experts, rows, row_bytes]
+//   in, ids, out  as for ggml_matvec_experts
+Status ggml_matvec_experts_glu(Backend& backend, const TensorView& out, const TensorView& gate,
+                               const TensorView& up, GgmlType type, const TensorView& in,
+                               const TensorView& ids);
 
 } // namespace cookillm

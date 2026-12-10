@@ -1,7 +1,7 @@
-// ggml_matvec and ggml_matvec_experts on the GPU against llama.cpp's own CUDA kernels, bit for bit,
-// on real rows of every block type in the GGUF checkpoint. Built only with COOKILLM_GPU_TESTS and
-// labelled "gpu"; needs COOKILLM_GGUF_PATH and COOKILLM_REF_DIR in host.env and references from
-// tools/ref/make_mmvq_refs.sh.
+// ggml_matvec, ggml_matvec_experts and their SwiGLU forms on the GPU against llama.cpp's own CUDA
+// kernels, bit for bit, on real rows of every block type and row length in the GGUF checkpoint.
+// Built only with COOKILLM_GPU_TESTS and labelled "gpu"; needs COOKILLM_GGUF_PATH and
+// COOKILLM_REF_DIR in host.env and references from tools/ref/make_mmvq_refs.sh.
 
 #include "core/cuda_backend.hpp"
 #include "core/device_arena.hpp"
@@ -106,6 +106,57 @@ TEST_F(GgmlMatvecGpuTest, ExpertsMatchLlamaCppBitForBit) {
       const Status status = ggml_matvec_experts(
           cuda_, device_view(out, DType::kF32, Dims({c.tokens, ref.slots, ref.expert_rows})),
           weight_view, ref.type, in, device_view(ids, DType::kI32, Dims({c.tokens, ref.slots})));
+      ASSERT_TRUE(status.is_ok()) << status.to_string();
+      EXPECT_EQ(count_differences(out, c.out.values), 0u) << "of " << c.out.values.size();
+    }
+    arena_.reset();
+  }
+}
+
+TEST_F(GgmlMatvecGpuTest, GluMatchesLlamaCppBitForBit) {
+  for (const testing::MmvqRef& ref : refs_) {
+    void* gate = upload(ref.weights.data(), ref.weights.size());
+    void* up = upload(ref.up_weights.data(), ref.up_weights.size());
+    const Dims weight_shape({ref.rows, ref.row_bytes});
+    for (const testing::MmvqCase& c : ref.glu) {
+      SCOPED_TRACE(std::string(ggml_type_name(ref.type)) + " " + ref.tensor + ", " +
+                   std::to_string(c.tokens) + " columns");
+      const TensorView in = quantized(c, c.tokens, ref.cols);
+      void* out = arena_.allocate(c.out.values.size() * sizeof(float)).value();
+      const Status status =
+          ggml_matvec_glu(cuda_, device_view(out, DType::kF32, Dims({c.tokens, ref.rows})),
+                          device_view(gate, DType::kU8, weight_shape),
+                          device_view(up, DType::kU8, weight_shape), ref.type, in);
+      ASSERT_TRUE(status.is_ok()) << status.to_string();
+      EXPECT_EQ(count_differences(out, c.out.values), 0u) << "of " << c.out.values.size();
+    }
+    arena_.reset();
+  }
+}
+
+TEST_F(GgmlMatvecGpuTest, ExpertsGluMatchLlamaCppBitForBit) {
+  for (const testing::MmvqRef& ref : refs_) {
+    if (ref.expert_glu_cases.empty()) {
+      continue;
+    }
+    const Dims weight_shape({ref.experts, ref.expert_rows, ref.expert_row_bytes});
+    const TensorView gate = device_view(
+        upload(ref.expert_weights.data(), ref.expert_weights.size()), DType::kU8, weight_shape);
+    const TensorView up =
+        device_view(upload(ref.expert_up_weights.data(), ref.expert_up_weights.size()), DType::kU8,
+                    weight_shape);
+    for (const testing::MmvqCase& c : ref.expert_glu_cases) {
+      SCOPED_TRACE(std::string(ggml_type_name(ref.type)) + " " + ref.expert_tensor + ", " +
+                   std::to_string(c.tokens) + " tokens, " + std::to_string(c.n_in) +
+                   " activation rows each");
+      const TensorView q = quantized(c, c.tokens * c.n_in, ref.expert_cols);
+      const TensorView in =
+          device_view(q.data(), DType::kU8, Dims({c.tokens, c.n_in, q.shape()[1]}));
+      void* ids = upload(c.ids.data(), c.ids.size() * sizeof(std::int32_t));
+      void* out = arena_.allocate(c.out.values.size() * sizeof(float)).value();
+      const Status status = ggml_matvec_experts_glu(
+          cuda_, device_view(out, DType::kF32, Dims({c.tokens, ref.slots, ref.expert_rows})), gate,
+          up, ref.type, in, device_view(ids, DType::kI32, Dims({c.tokens, ref.slots})));
       ASSERT_TRUE(status.is_ok()) << status.to_string();
       EXPECT_EQ(count_differences(out, c.out.values), 0u) << "of " << c.out.values.size();
     }

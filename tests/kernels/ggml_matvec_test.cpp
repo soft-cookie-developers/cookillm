@@ -2,6 +2,7 @@
 #include "core/host_backend.hpp"
 #include "kernels/ggml_matvec.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -167,6 +168,55 @@ TEST_F(GgmlMatvecTest, ExpertsPickTheirMatrixAndActivations) {
       32 * 3 * 1 * 1, 32 * 3 * 2 * 1, 0, 0, 32 * 1 * 1 * 2, 32 * 1 * 2 * 2,
       32 * 2 * 1 * 2, 32 * 2 * 2 * 2};
   EXPECT_EQ(out, expected_shared);
+}
+
+TEST_F(GgmlMatvecTest, GluIsSiluOfTheGateProductTimesTheUpProduct) {
+  // Two rows of 32 values for gate and up, one activation column.
+  std::vector<std::uint8_t> gate(2 * 34);
+  std::vector<std::uint8_t> up(2 * 34);
+  put_q8_0(gate.data(), 0.5f, {3, -1});
+  put_q8_0(gate.data() + 34, 0.25f, {-6});
+  put_q8_0(up.data(), 2.0f, {1, 1});
+  put_q8_0(up.data() + 34, -1.0f, {4});
+  std::vector<std::uint8_t> in(kQ8_1BlockBytes);
+  put_q8_1(in.data(), 0.5f, {2, 3});
+  const TensorView x = view(in.data(), DType::kU8, {1, kQ8_1BlockBytes});
+
+  std::vector<float> g(2);
+  std::vector<float> u(2);
+  ASSERT_TRUE(ggml_matvec(backend_, view(g.data(), DType::kF32, {1, 2}),
+                          view(gate.data(), DType::kU8, {2, 34}), GgmlType::kQ8_0, x)
+                  .is_ok());
+  ASSERT_TRUE(ggml_matvec(backend_, view(u.data(), DType::kF32, {1, 2}),
+                          view(up.data(), DType::kU8, {2, 34}), GgmlType::kQ8_0, x)
+                  .is_ok());
+  std::vector<float> out(2, -1.0f);
+  ASSERT_TRUE(ggml_matvec_glu(backend_, view(out.data(), DType::kF32, {1, 2}),
+                              view(gate.data(), DType::kU8, {2, 34}),
+                              view(up.data(), DType::kU8, {2, 34}), GgmlType::kQ8_0, x)
+                  .is_ok());
+  for (int r = 0; r < 2; ++r) {
+    const double expected = u[r] * (g[r] / (1.0 + std::exp(-static_cast<double>(g[r]))));
+    EXPECT_EQ(out[r], static_cast<float>(expected)) << "row " << r;
+  }
+  EXPECT_NE(out[0], 0.0f);
+
+  // The expert form, with the second slot skipped.
+  std::vector<std::int32_t> ids = {0, -1};
+  std::vector<float> experts_out(4, -1.0f);
+  ASSERT_TRUE(ggml_matvec_experts_glu(backend_, view(experts_out.data(), DType::kF32, {1, 2, 2}),
+                                      view(gate.data(), DType::kU8, {1, 2, 34}),
+                                      view(up.data(), DType::kU8, {1, 2, 34}), GgmlType::kQ8_0,
+                                      view(in.data(), DType::kU8, {1, 1, kQ8_1BlockBytes}),
+                                      view(ids.data(), DType::kI32, {1, 2}))
+                  .is_ok());
+  EXPECT_EQ(experts_out, (std::vector<float>{out[0], out[1], 0.0f, 0.0f}));
+
+  // Gate and up must have one shape.
+  EXPECT_FALSE(ggml_matvec_glu(backend_, view(out.data(), DType::kF32, {1, 1}),
+                               view(gate.data(), DType::kU8, {1, 34}),
+                               view(up.data(), DType::kU8, {2, 34}), GgmlType::kQ8_0, x)
+                   .is_ok());
 }
 
 TEST_F(GgmlMatvecTest, ColumnLimitsFollowLlamaCpp) {

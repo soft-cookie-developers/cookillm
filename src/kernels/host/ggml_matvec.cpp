@@ -45,6 +45,12 @@ void dequantize_row(const std::uint8_t* row, std::int64_t row_bytes, std::int64_
   dequantize_ggml(out, blocks, type);
 }
 
+// up * silu(gate), from the two products, in double and rounded once.
+float swiglu(float gate, float up) {
+  const double g = gate;
+  return static_cast<float>(static_cast<double>(up) * (g / (1.0 + std::exp(-g))));
+}
+
 } // namespace
 
 void quantize_q8_1(const TensorView& out, const TensorView& in) {
@@ -119,6 +125,64 @@ void ggml_matvec_experts(const TensorView& out, const TensorView& weights, GgmlT
       for (std::int64_t r = 0; r < nrows; ++r) {
         dequantize_row(matrix + r * row_bytes, row_bytes, cols, type, row);
         dst[r] = dot_q8_1(row, activations, cols);
+      }
+    }
+  }
+}
+
+void ggml_matvec_glu(const TensorView& out, const TensorView& gate, const TensorView& up,
+                     GgmlType type, const TensorView& in) {
+  const std::int64_t ncols = out.shape()[0];
+  const std::int64_t nrows = out.shape()[1];
+  const std::int64_t row_bytes = gate.shape()[1];
+  const std::int64_t cols = in.shape()[1] / kQ8_1Bytes * kQ8_1Values;
+  const auto* g = static_cast<const std::uint8_t*>(gate.data());
+  const auto* u = static_cast<const std::uint8_t*>(up.data());
+  const auto* x = static_cast<const std::uint8_t*>(in.data());
+  auto* y = static_cast<float*>(out.data());
+  std::vector<float> gate_row;
+  std::vector<float> up_row;
+  for (std::int64_t r = 0; r < nrows; ++r) {
+    dequantize_row(g + r * row_bytes, row_bytes, cols, type, gate_row);
+    dequantize_row(u + r * row_bytes, row_bytes, cols, type, up_row);
+    for (std::int64_t c = 0; c < ncols; ++c) {
+      const std::uint8_t* activations = x + c * in.shape()[1];
+      y[c * nrows + r] =
+          swiglu(dot_q8_1(gate_row, activations, cols), dot_q8_1(up_row, activations, cols));
+    }
+  }
+}
+
+void ggml_matvec_experts_glu(const TensorView& out, const TensorView& gate, const TensorView& up,
+                             GgmlType type, const TensorView& in, const TensorView& ids) {
+  const std::int64_t tokens = out.shape()[0];
+  const std::int64_t slots = out.shape()[1];
+  const std::int64_t nrows = out.shape()[2];
+  const std::int64_t row_bytes = gate.shape()[2];
+  const std::int64_t n_in = in.shape()[1];
+  const std::int64_t in_bytes = in.shape()[2];
+  const std::int64_t cols = in_bytes / kQ8_1Bytes * kQ8_1Values;
+  const auto* g = static_cast<const std::uint8_t*>(gate.data());
+  const auto* u = static_cast<const std::uint8_t*>(up.data());
+  const auto* x = static_cast<const std::uint8_t*>(in.data());
+  const auto* id = static_cast<const std::int32_t*>(ids.data());
+  auto* y = static_cast<float*>(out.data());
+  std::vector<float> gate_row;
+  std::vector<float> up_row;
+  for (std::int64_t t = 0; t < tokens; ++t) {
+    for (std::int64_t s = 0; s < slots; ++s) {
+      float* dst = y + (t * slots + s) * nrows;
+      const std::int32_t expert = id[t * slots + s];
+      if (expert < 0) {
+        std::fill(dst, dst + nrows, 0.0f);
+        continue;
+      }
+      const std::uint8_t* activations = x + (t * n_in + s % n_in) * in_bytes;
+      const std::int64_t matrix = static_cast<std::int64_t>(expert) * nrows * row_bytes;
+      for (std::int64_t r = 0; r < nrows; ++r) {
+        dequantize_row(g + matrix + r * row_bytes, row_bytes, cols, type, gate_row);
+        dequantize_row(u + matrix + r * row_bytes, row_bytes, cols, type, up_row);
+        dst[r] = swiglu(dot_q8_1(gate_row, activations, cols), dot_q8_1(up_row, activations, cols));
       }
     }
   }

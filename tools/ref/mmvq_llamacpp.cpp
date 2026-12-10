@@ -11,6 +11,11 @@
 // per token, for each token count that llama.cpp sends to MMVQ, with the activations shared by the
 // slots (one row per token) and with one activation row per slot.
 //
+// Each product is also run as the first half of a SwiGLU feed-forward, silu(gate) * up through
+// ggml_swiglu_split, which llama.cpp fuses into one MMVQ kernel where it can: gate the rows above,
+// up the next kRows rows (or, for experts, rows kExpertRows to 2 * kExpertRows of the same
+// experts), on the same activations.
+//
 // The column and token counts follow llama.cpp's dispatch for an RTX 3090 (compute capability
 // 8.6), from ggml/src/ggml-cuda/ggml-cuda.cu, mmvq.cu and mmq-few.cu at the commit in host.env:
 // above them it runs a matrix kernel instead, which is not what this reference is for. The program
@@ -22,6 +27,7 @@
 //   <stem>.plain.n<N>.out.npy     float32 [N, kRows]         llama.cpp's result
 //   <stem>.experts.in<I>.t<T>.x.npy    float32 [T, I, cols]
 //   <stem>.experts.in<I>.t<T>.out.npy  float32 [T, kSlots, kExpertRows]
+//   <stem>.glu.n<N>.{x,out}.npy, <stem>.experts_glu.in<I>.t<T>.{x,out}.npy   the SwiGLU forms
 // The expert ids of each case are in the manifest.
 //
 // usage: mmvq_llamacpp <first .gguf file> <out_dir>
@@ -196,6 +202,28 @@ std::vector<float> plain_product(ggml_backend_t backend, const Tensor& t,
   return values;
 }
 
+// silu(x times gate transposed) * (x times up transposed), with the gate rows first in `weights`
+// and the up rows after them.
+std::vector<float> plain_glu(ggml_backend_t backend, const Tensor& t,
+                             const std::vector<uint8_t>& weights, const std::vector<float>& x,
+                             int64_t ncols) {
+  ggml_context* ctx = new_context();
+  ggml_tensor* gate_w = ggml_new_tensor_2d(ctx, t.type, t.ne[0], kRows);
+  ggml_tensor* up_w = ggml_new_tensor_2d(ctx, t.type, t.ne[0], kRows);
+  ggml_tensor* in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, t.ne[0], ncols);
+  ggml_tensor* out =
+      ggml_swiglu_split(ctx, ggml_mul_mat(ctx, gate_w, in), ggml_mul_mat(ctx, up_w, in));
+  ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+  const std::size_t half = weights.size() / 2;
+  ggml_backend_tensor_set(gate_w, weights.data(), 0, half);
+  ggml_backend_tensor_set(up_w, weights.data() + half, 0, half);
+  ggml_backend_tensor_set(in, x.data(), 0, x.size() * sizeof(float));
+  std::vector<float> values = compute(backend, ctx, out);
+  ggml_backend_buffer_free(buffer);
+  ggml_free(ctx);
+  return values;
+}
+
 std::vector<float> experts_product(ggml_backend_t backend, const Tensor& t,
                                    const std::vector<uint8_t>& weights, const std::vector<float>& x,
                                    const std::vector<int32_t>& ids, int64_t n_in, int64_t tokens) {
@@ -206,6 +234,29 @@ std::vector<float> experts_product(ggml_backend_t backend, const Tensor& t,
   ggml_tensor* out = ggml_mul_mat_id(ctx, w, in, id);
   ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
   ggml_backend_tensor_set(w, weights.data(), 0, weights.size());
+  ggml_backend_tensor_set(in, x.data(), 0, x.size() * sizeof(float));
+  ggml_backend_tensor_set(id, ids.data(), 0, ids.size() * sizeof(int32_t));
+  std::vector<float> values = compute(backend, ctx, out);
+  ggml_backend_buffer_free(buffer);
+  ggml_free(ctx);
+  return values;
+}
+
+// The SwiGLU form of experts_product, with gate and up experts of the same shape.
+std::vector<float> experts_glu(ggml_backend_t backend, const Tensor& t,
+                               const std::vector<uint8_t>& gate_weights,
+                               const std::vector<uint8_t>& up_weights, const std::vector<float>& x,
+                               const std::vector<int32_t>& ids, int64_t n_in, int64_t tokens) {
+  ggml_context* ctx = new_context();
+  ggml_tensor* gate_w = ggml_new_tensor_3d(ctx, t.type, t.ne[0], kExpertRows, kExperts);
+  ggml_tensor* up_w = ggml_new_tensor_3d(ctx, t.type, t.ne[0], kExpertRows, kExperts);
+  ggml_tensor* in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, t.ne[0], n_in, tokens);
+  ggml_tensor* id = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kSlots, tokens);
+  ggml_tensor* out = ggml_swiglu_split(ctx, ggml_mul_mat_id(ctx, gate_w, in, id),
+                                       ggml_mul_mat_id(ctx, up_w, in, id));
+  ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+  ggml_backend_tensor_set(gate_w, gate_weights.data(), 0, gate_weights.size());
+  ggml_backend_tensor_set(up_w, up_weights.data(), 0, up_weights.size());
   ggml_backend_tensor_set(in, x.data(), 0, x.size() * sizeof(float));
   ggml_backend_tensor_set(id, ids.data(), 0, ids.size() * sizeof(int32_t));
   std::vector<float> values = compute(backend, ctx, out);
@@ -304,17 +355,29 @@ int main(int argc, char** argv) {
     }
     manifest << ",\n \"plain_cols\": " << json_list(plain_cols);
 
+    const std::vector<uint8_t> glu_weights =
+        read_bytes(gguf_path, t.file_offset, static_cast<std::size_t>(2 * kRows) * t.row_bytes);
+    for (int n = 1; n <= plain_max_cols(type, cols); ++n) {
+      const std::vector<float> x = activations(n, cols, 1500u + static_cast<uint32_t>(n));
+      const std::vector<float> out = plain_glu(backend, t, glu_weights, x, n);
+      const std::string stem = file_stem + ".glu.n" + std::to_string(n);
+      write_npy_f32(out_dir / (stem + ".x.npy"), {n, cols}, x);
+      write_npy_f32(out_dir / (stem + ".out.npy"), {n, kRows}, out);
+    }
+
     const auto expert_tensor = first_3d.find(key);
     if (expert_tensor != first_3d.end()) {
       const Tensor& e = expert_tensor->second;
       const int64_t experts[kExperts] = {0, 1, e.ne[2] - 2, e.ne[2] - 1};
       std::vector<uint8_t> expert_weights;
+      std::vector<uint8_t> up_weights; // the next kExpertRows rows of each expert
       for (int64_t expert : experts) {
         const std::size_t offset =
             e.file_offset + static_cast<std::size_t>(expert * e.ne[1]) * e.row_bytes;
-        const std::vector<uint8_t> rows =
-            read_bytes(gguf_path, offset, static_cast<std::size_t>(kExpertRows) * e.row_bytes);
-        expert_weights.insert(expert_weights.end(), rows.begin(), rows.end());
+        const std::size_t bytes = static_cast<std::size_t>(kExpertRows) * e.row_bytes;
+        const std::vector<uint8_t> rows = read_bytes(gguf_path, offset, 2 * bytes);
+        expert_weights.insert(expert_weights.end(), rows.begin(), rows.begin() + bytes);
+        up_weights.insert(up_weights.end(), rows.begin() + bytes, rows.end());
       }
       manifest << ",\n \"experts\": {\n  \"tensor\": \"" << e.name << "\",\n  \"cols\": " << e.ne[0]
                << ",\n  \"rows\": " << kExpertRows << ",\n  \"rows_per_expert\": " << e.ne[1]
@@ -342,6 +405,12 @@ int main(int argc, char** argv) {
               file_stem + ".experts.in" + std::to_string(n_in) + ".t" + std::to_string(tokens);
           write_npy_f32(out_dir / (stem + ".x.npy"), {tokens, n_in, e.ne[0]}, x);
           write_npy_f32(out_dir / (stem + ".out.npy"), {tokens, kSlots, kExpertRows}, out);
+          const std::vector<float> glu =
+              experts_glu(backend, e, expert_weights, up_weights, x, ids, n_in, tokens);
+          const std::string glu_stem =
+              file_stem + ".experts_glu.in" + std::to_string(n_in) + ".t" + std::to_string(tokens);
+          write_npy_f32(out_dir / (glu_stem + ".x.npy"), {tokens, n_in, e.ne[0]}, x);
+          write_npy_f32(out_dir / (glu_stem + ".out.npy"), {tokens, kSlots, kExpertRows}, glu);
           manifest << (first_case ? "\n" : ",\n") << "   {\"in\": " << n_in
                    << ", \"tokens\": " << tokens
                    << ", \"ids\": " << json_list(std::vector<int64_t>(ids.begin(), ids.end()))
