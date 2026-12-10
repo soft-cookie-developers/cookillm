@@ -15,7 +15,8 @@ Result<std::unique_ptr<LoadedModel>> load_model_dir(const std::string& model_dir
   const auto start = std::chrono::steady_clock::now();
   const ModelLoadOptions options;
   ModelMemory memory;
-  COOKILLM_ASSIGN_OR_RETURN(memory, model_memory(loaded->checkpoint, loaded->config.text, options));
+  COOKILLM_ASSIGN_OR_RETURN(
+      memory, model_memory(*loaded->backend, loaded->checkpoint, loaded->config.text, options));
   Result<DeviceArena> weights = DeviceArena::create(loaded->backend->allocator(), memory.weights);
   COOKILLM_RETURN_IF_ERROR(weights.status());
   loaded->weights.emplace(std::move(weights).value());

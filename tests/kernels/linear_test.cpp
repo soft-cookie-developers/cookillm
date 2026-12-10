@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <random>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -143,6 +144,69 @@ TEST_F(Int4LinearTest, RejectsBadArguments) {
                         view(in.data(), DType::kBF16, {1, 16}), elsewhere, arena_)
                 .message(),
             "weights is on cuda but the backend runs on host");
+}
+
+TEST(Int4LinearHostLayouts, DequantizedWeightsGiveTheSameBitsAsPacked) {
+  // Random weights over two groups of 128, with scales that are not bf16 values, so the bf16
+  // rounding of the scale and of each product both matter.
+  constexpr std::int64_t kOut = 24;
+  constexpr std::int64_t kIn = 256;
+  constexpr int kGroup = 128;
+  constexpr std::int64_t kRows = 3;
+  std::mt19937 random(20261207);
+  std::uniform_int_distribution<std::uint32_t> word(0, 0xFFFFFFFFu);
+  std::uniform_real_distribution<float> value(-2.0f, 2.0f);
+  std::vector<std::uint32_t> packed(static_cast<std::size_t>(kOut * kIn / 8));
+  for (std::uint32_t& w : packed) {
+    w = word(random);
+  }
+  std::vector<std::uint16_t> scales(static_cast<std::size_t>(kOut * kIn / kGroup));
+  for (std::size_t i = 0; i < scales.size(); ++i) {
+    // f16 scales near 1/64 with low mantissa bits set.
+    scales[i] = static_cast<std::uint16_t>(0x2401 + 37 * i);
+  }
+  std::vector<float> x(static_cast<std::size_t>(kRows * kIn));
+  for (float& v : x) {
+    v = value(random);
+  }
+  const std::vector<std::uint16_t> in = bf16(x);
+
+  const auto host = [](void* data, DType dtype, Dims shape) {
+    return TensorView::contiguous(data, dtype, shape, Device::kHost).value();
+  };
+  // Prepares into an arena of exactly the size int4_linear_weight_bytes gives, then multiplies.
+  const auto run = [&](HostBackend& backend, Int4Linear& weights) {
+    const std::size_t capacity = int4_linear_weight_bytes(backend, kOut, kIn, kGroup);
+    DeviceArena arena = DeviceArena::create(backend.allocator(), capacity).value();
+    weights = prepare_int4_linear(backend, arena, host(packed.data(), DType::kI32, {kOut, kIn / 8}),
+                                  host(scales.data(), DType::kF16, {kOut, kIn / kGroup}), kGroup)
+                  .value();
+    std::vector<std::uint16_t> out(static_cast<std::size_t>(kRows * kOut));
+    std::vector<std::uint16_t> input = in;
+    const Status status =
+        int4_linear(backend, host(out.data(), DType::kBF16, {kRows, kOut}),
+                    host(input.data(), DType::kBF16, {kRows, kIn}), weights, arena);
+    EXPECT_TRUE(status.is_ok()) << status.to_string();
+    return out;
+  };
+
+  HostBackend packed_backend;
+  HostBackend dequantizing_backend(HostBackendOptions{.dequantize_int4 = true});
+  Int4Linear packed_weights;
+  Int4Linear dequantized_weights;
+  const std::vector<std::uint16_t> packed_out = run(packed_backend, packed_weights);
+  const std::vector<std::uint16_t> dequantized_out = run(dequantizing_backend, dequantized_weights);
+
+  EXPECT_EQ(packed_out, dequantized_out);
+  EXPECT_EQ(packed_weights.weight.dtype(), DType::kI32);
+  EXPECT_EQ(dequantized_weights.weight.dtype(), DType::kBF16);
+  EXPECT_EQ(dequantized_weights.weight.shape(), Dims({kOut, kIn}));
+  EXPECT_EQ(dequantized_weights.scales.data(), nullptr);
+  // Half a byte per weight, then 96 bytes of scales, each rounded up to 256; two bytes per weight.
+  EXPECT_EQ(int4_linear_weight_bytes(packed_backend, kOut, kIn, kGroup),
+            std::size_t{kOut * kIn / 2 + 256});
+  EXPECT_EQ(int4_linear_weight_bytes(dequantizing_backend, kOut, kIn, kGroup),
+            std::size_t{kOut * kIn * 2});
 }
 
 } // namespace

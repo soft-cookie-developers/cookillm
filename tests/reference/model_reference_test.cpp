@@ -27,7 +27,8 @@ constexpr int kLayers = 4;
 const std::vector<std::int32_t> kPrompt = {760, 6511, 314, 9338, 369};
 
 struct Loaded {
-  HostBackend backend;
+  // The int4 projections are dequantized once, since every test multiplies with them many times.
+  HostBackend backend{HostBackendOptions{.dequantize_int4 = true}};
   std::optional<DeviceArena> weights;
   std::optional<Model> model;
 };
@@ -46,7 +47,8 @@ protected:
     const ModelConfig config = load_model_config(dir.value()).value();
     ModelLoadOptions options;
     options.layers = kLayers;
-    const ModelMemory memory = model_memory(checkpoint, config.text, options).value();
+    const ModelMemory memory =
+        model_memory(loaded_->backend, checkpoint, config.text, options).value();
     loaded_->weights = DeviceArena::create(loaded_->backend.allocator(), memory.weights).value();
     DeviceArena staging = DeviceArena::create(loaded_->backend.allocator(), memory.staging).value();
     loaded_->model =

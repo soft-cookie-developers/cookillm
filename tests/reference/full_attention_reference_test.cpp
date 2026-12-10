@@ -27,8 +27,10 @@ constexpr const char* kLayer = "model.language_model.layers.3.self_attn";
 constexpr int kBlockSize = 3;
 
 struct Layer {
-  HostBackend backend;
-  DeviceArena weights = DeviceArena::create(backend.allocator(), std::size_t{96} << 20).value();
+  // The int4 projections are dequantized once, since every test multiplies with them many times.
+  HostBackend backend{HostBackendOptions{.dequantize_int4 = true}};
+  // Layer 3's attention takes 200 MiB with its int4 weights dequantized to bf16.
+  DeviceArena weights = DeviceArena::create(backend.allocator(), std::size_t{256} << 20).value();
   DeviceArena staging = DeviceArena::create(backend.allocator(), std::size_t{48} << 20).value();
   DeviceArena scratch = DeviceArena::create(backend.allocator(), std::size_t{8} << 20).value();
   std::optional<ShardedCheckpoint> checkpoint;
