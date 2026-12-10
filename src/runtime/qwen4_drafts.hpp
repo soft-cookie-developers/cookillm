@@ -41,7 +41,7 @@ public:
   // Device memory create() takes for `limits`, and the scratch the block's steps need.
   static std::size_t memory_bytes(const qwen4::Model& model, const Qwen4Limits& limits);
   static std::size_t scratch_bytes(const Backend& backend, const qwen4::Model& model,
-                                   const Qwen4Limits& limits);
+                                   const qwen4::Mtp& mtp, const Qwen4Limits& limits);
 
   // The model and the block must outlive the result.
   static Result<Qwen4Drafts> create(Backend& backend, const qwen4::Model& model,

@@ -6,6 +6,7 @@
 #include "kernels/gated_delta_f32.hpp"
 #include "model/qwen4/state.hpp"
 
+#include <algorithm>
 #include <string>
 
 namespace cookillm::qwen4 {
@@ -112,12 +113,25 @@ std::size_t deltanet_state_bytes(const Config& config, std::int64_t slots) {
          aligned_f32_bytes(recurrent_state_shape(config, slots));
 }
 
-std::size_t deltanet_workspace_bytes(const Config& config, std::int64_t n) {
-  if (n < kGatedDeltaChunkedMinTokens) {
-    return 0;
-  }
-  return static_cast<std::size_t>(gated_delta_chunked_workspace_bytes(
-      n, config.key_heads, config.value_heads, config.delta_head_dim));
+std::size_t deltanet_scratch_bytes(const Backend& backend, const DeltaNet& layer, std::int64_t n,
+                                   const Config& config) {
+  const std::int64_t channels = config.conv_channels();
+  // A long run's chunked rule takes its workspace for the run, which is at most the step.
+  const std::size_t rule =
+      layer.chunked && n >= kGatedDeltaChunkedMinTokens
+          ? aligned_bytes(DType::kU8,
+                          Dims({gated_delta_chunked_workspace_bytes(
+                              n, config.key_heads, config.value_heads, config.delta_head_dim)}))
+          : 0;
+  // qkvz and beta_alpha read x's q8_1 form; the output projection quantizes the core itself.
+  const std::size_t core = aligned_f32_bytes(Dims({n, channels})) +
+                           aligned_f32_bytes(Dims({n, config.value_heads, config.delta_head_dim})) +
+                           std::max(rule, linear_scratch_bytes(backend, layer.out, n, false));
+  const std::size_t beta_alpha =
+      aligned_f32_bytes(Dims({n, 2 * config.value_heads})) +
+      std::max(linear_scratch_bytes(backend, layer.beta_alpha, n, true), core);
+  return aligned_f32_bytes(Dims({n, channels + config.value_width()})) +
+         std::max(linear_scratch_bytes(backend, layer.qkvz, n, true), beta_alpha);
 }
 
 Status deltanet_decode(Backend& backend, DeviceArena& scratch, const TensorView& out,

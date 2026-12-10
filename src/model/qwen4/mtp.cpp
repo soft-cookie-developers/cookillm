@@ -5,7 +5,9 @@
 #include "kernels/f32_norm.hpp"
 #include "kernels/hyper_connection.hpp"
 #include "kernels/row_gather.hpp"
+#include "model/qwen4/state.hpp"
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 
@@ -74,17 +76,29 @@ Result<Mtp> load_mtp(Backend& backend, DeviceArena& weights, const GgufCheckpoin
   return mtp;
 }
 
-std::size_t mtp_scratch_bytes(const Backend& backend, const Model& model, std::int64_t n,
-                              std::int64_t capacity) {
+std::size_t mtp_scratch_bytes(const Backend& backend, const Model& model, const Mtp& mtp,
+                              std::int64_t n, std::int64_t capacity) {
   const Config& config = model.config;
-  const auto rows = static_cast<std::size_t>(n);
-  const auto hidden = static_cast<std::size_t>(config.hidden);
-  const auto width = static_cast<std::size_t>(config.hc) * hidden;
-  // The embedding and its norm, the norm of h, and the paired streams with their q8_1 form, on top
-  // of what a trunk step of as many rows takes for one layer and the head.
-  const std::size_t own =
-      rows * (2 * hidden + width + 2 * width) * sizeof(float) + rows * 2 * width / 32 * 36;
-  return scratch_bytes(backend, model, n, capacity) + own + 8 * kAllocationAlignment;
+  const std::size_t hidden = aligned_f32_bytes(Dims({n, config.hidden}));
+  const std::size_t q8 = aligned_q8_bytes(n, config.hidden);
+  // The normed embedding, the normed h and their pairs, held through the step; the projection of
+  // the pairs quantizes them itself.
+  const std::size_t pairs = hidden + aligned_f32_bytes(Dims({n, 1, config.hc * config.hidden})) +
+                            aligned_f32_bytes(Dims({n, config.hc, 2 * config.hidden}));
+  // Then the block as enqueue_step runs a layer, and the head over at most n output rows.
+  const std::size_t block =
+      std::max(q8 + std::max(mix_scratch_bytes(backend, mtp.attn_mixer, n, config),
+                             attention_scratch_bytes(backend, mtp.attention, n, capacity, config)),
+               q8 + std::max(mix_scratch_bytes(backend, mtp.ffn_mixer, n, config),
+                             moe_scratch_bytes(backend, mtp.moe, n, config)));
+  const std::size_t head = aligned_f32_bytes(Dims({n, config.hc * config.hidden})) +
+                           normed_bytes(n, config) + hidden + (model.output.quantized() ? q8 : 0) +
+                           std::max(mix_scratch_bytes(backend, mtp.head_mixer, n, config),
+                                    linear_scratch_bytes(backend, model.output, n, true));
+  const std::size_t held =
+      2 * hidden + aligned_f32_bytes(Dims({n, config.hc})) + normed_bytes(n, config);
+  return pairs + std::max(linear_scratch_bytes(backend, mtp.eh_proj, n * config.hc, false),
+                          held + std::max(block, head));
 }
 
 Status mtp_step(Backend& backend, DeviceArena& scratch, const TensorView& logits,

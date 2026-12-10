@@ -79,16 +79,19 @@ Status run(const cookillm::serve::Options& options) {
     COOKILLM_ASSIGN_OR_RETURN(limits.max_step_tokens,
                               cookillm::apps::default_step_tokens(*loaded, limits));
   }
-  Result<cookillm::Qwen4Session> made = cookillm::Qwen4Session::create(
-      *loaded->backend, loaded->model, limits, loaded->mtp ? &*loaded->mtp : nullptr);
+  const cookillm::qwen4::Mtp* mtp = loaded->mtp ? &*loaded->mtp : nullptr;
+  std::size_t memory = 0;
+  COOKILLM_ASSIGN_OR_RETURN(
+      memory, cookillm::Qwen4Session::memory_bytes(*loaded->backend, loaded->model, limits, mtp));
+  Result<cookillm::Qwen4Session> made =
+      cookillm::Qwen4Session::create(*loaded->backend, loaded->model, limits, mtp);
   COOKILLM_RETURN_IF_ERROR(made.status());
   cookillm::Qwen4Session session = std::move(made).value();
   std::fprintf(stderr,
                "loaded in %.1f s: %d slots of %d tokens, steps of %d, %.2f GiB of cache and "
                "workspace\n",
                loaded->load_seconds, limits.max_seqs, limits.max_tokens, limits.max_step_tokens,
-               cookillm::apps::gib(
-                   cookillm::Qwen4Session::memory_bytes(*loaded->backend, loaded->model, limits)));
+               cookillm::apps::gib(memory));
 
   cookillm::SessionStepper<cookillm::Qwen4Session> stepper(session, limits.max_seqs,
                                                            limits.max_tokens);

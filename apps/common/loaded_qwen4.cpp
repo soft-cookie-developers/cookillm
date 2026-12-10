@@ -88,7 +88,8 @@ Result<int> default_step_tokens(LoadedQwen4& loaded, const Qwen4Limits& limits) 
                   std::to_string(*free >> 20) + " MiB free leaves no room for a session");
   }
   return Qwen4Session::fitting_step_tokens(*loaded.backend, loaded.model, limits,
-                                           *free - kRecordingReserveBytes);
+                                           *free - kRecordingReserveBytes,
+                                           loaded.mtp ? &*loaded.mtp : nullptr);
 }
 
 Result<qwen4::KvFormat> parse_kv_format(std::string_view text) {

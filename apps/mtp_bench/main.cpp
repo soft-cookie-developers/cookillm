@@ -114,7 +114,7 @@ Result<std::unique_ptr<Runner>> Runner::create(Backend& backend, const qwen4::Mo
       r->history_, qwen4::create_state_history(backend, *r->cache_arena_, config, kVerifyRows));
   Result<DeviceArena> scratch = DeviceArena::create(
       backend.allocator(), std::max(qwen4::scratch_bytes(backend, model, n, capacity),
-                                    qwen4::mtp_scratch_bytes(backend, model, n, capacity)));
+                                    qwen4::mtp_scratch_bytes(backend, model, mtp, n, capacity)));
   COOKILLM_RETURN_IF_ERROR(scratch.status());
   r->scratch_.emplace(std::move(scratch).value());
   const std::size_t io_bytes =

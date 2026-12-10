@@ -44,8 +44,8 @@ std::size_t Qwen4Drafts::memory_bytes(const qwen4::Model& model, const Qwen4Limi
 }
 
 std::size_t Qwen4Drafts::scratch_bytes(const Backend& backend, const qwen4::Model& model,
-                                       const Qwen4Limits& limits) {
-  return qwen4::mtp_scratch_bytes(backend, model, block_rows(limits), limits.max_tokens);
+                                       const qwen4::Mtp& mtp, const Qwen4Limits& limits) {
+  return qwen4::mtp_scratch_bytes(backend, model, mtp, block_rows(limits), limits.max_tokens);
 }
 
 Result<Qwen4Drafts> Qwen4Drafts::create(Backend& backend, const qwen4::Model& model,

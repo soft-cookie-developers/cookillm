@@ -33,6 +33,10 @@ struct Moe {
 Result<Moe> load_moe(Backend& backend, DeviceArena& arena, const GgufCheckpoint& checkpoint,
                      int layer, const Config& config);
 
+// The most scratch moe_decode holds at once for a step of n rows.
+std::size_t moe_scratch_bytes(const Backend& backend, const Moe& layer, std::int64_t n,
+                              const Config& config);
+
 // out (F32 [n, hidden]) = the block applied to x (F32 [n, hidden]); `q8` is x's q8_1 form.
 Status moe_decode(Backend& backend, DeviceArena& scratch, const TensorView& out,
                   const TensorView& x, const TensorView& q8, const Moe& layer, const Step& step,

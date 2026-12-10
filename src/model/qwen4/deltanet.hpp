@@ -49,9 +49,9 @@ Result<DeltaNetState> create_deltanet_state(Backend& backend, DeviceArena& arena
 // Bytes create_deltanet_state takes from its arena, alignment included.
 std::size_t deltanet_state_bytes(const Config& config, std::int64_t slots);
 
-// Bytes of scratch deltanet_decode takes for a step of n rows beyond its per-row tensors: the
-// chunked rule's workspace for a run as long as the step.
-std::size_t deltanet_workspace_bytes(const Config& config, std::int64_t n);
+// The most scratch deltanet_decode holds at once for a step of n rows, any of them in a long run.
+std::size_t deltanet_scratch_bytes(const Backend& backend, const DeltaNet& layer, std::int64_t n,
+                                   const Config& config);
 
 // out (F32 [n, hidden]) = the block applied to x (F32 [n, hidden]); `q8` is x's q8_1 form. The
 // step's long runs take the chunked rule where layer.chunked, its other rows the rule token by

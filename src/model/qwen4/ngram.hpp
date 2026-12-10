@@ -74,6 +74,10 @@ Status prefetch_ngram_rows(std::span<const std::int32_t> rows, const Ngram& laye
 std::vector<float> ngram_embedding(std::span<const std::int32_t> rows, const Ngram& layer,
                                    const NgramConfig& config);
 
+// The most scratch ngram_decode holds at once for a step of n rows.
+std::size_t ngram_scratch_bytes(const Backend& backend, const Ngram& layer, std::int64_t n,
+                                const Config& config);
+
 // Adds the block into `streams` (F32 [n, hc, hidden]); `embedding` (F32 [n, ngram width]) holds
 // each token's gathered rows. `after`, when given (a state of at least n slots), takes each row's
 // slot state just after that row, in its slot of the same index.

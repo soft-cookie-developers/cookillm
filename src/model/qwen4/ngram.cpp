@@ -5,6 +5,7 @@
 #include "kernels/ngram_embedding.hpp"
 #include "model/qwen4/state.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 
@@ -135,6 +136,17 @@ std::vector<float> ngram_embedding(std::span<const std::int32_t> rows, const Ngr
     }
   }
   return out;
+}
+
+std::size_t ngram_scratch_bytes(const Backend& backend, const Ngram& layer, std::int64_t n,
+                                const Config& config) {
+  // The key, then the value, then the query and the gated sum; key and value quantize the
+  // embedding themselves.
+  const std::size_t per_stream = aligned_f32_bytes(Dims({n, config.hc, config.hidden}));
+  const std::size_t value =
+      aligned_f32_bytes(Dims({n, config.hidden})) +
+      std::max(linear_scratch_bytes(backend, layer.value, n, false), 2 * per_stream);
+  return per_stream + std::max(linear_scratch_bytes(backend, layer.key, n, false), value);
 }
 
 Status ngram_decode(Backend& backend, DeviceArena& scratch, const TensorView& streams,

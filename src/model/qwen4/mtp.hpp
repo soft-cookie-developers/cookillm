@@ -52,8 +52,8 @@ Result<Mtp> load_mtp(Backend& backend, DeviceArena& weights, const GgufCheckpoin
                      const Config& config);
 
 // The bytes of scratch mtp_step() needs for `n` rows over a cache of `capacity` positions.
-std::size_t mtp_scratch_bytes(const Backend& backend, const Model& model, std::int64_t n,
-                              std::int64_t capacity);
+std::size_t mtp_scratch_bytes(const Backend& backend, const Model& model, const Mtp& mtp,
+                              std::int64_t n, std::int64_t capacity);
 
 // Queues the block for the step's rows: row i is `tokens[i]` at its slot and position in `step`,
 // with h_in row i the trunk's (or the previous draft's) streams at the position before.

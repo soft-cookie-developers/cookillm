@@ -101,6 +101,25 @@ std::int64_t expert_swiglu_linear_workspace_bytes(const Backend& backend,
                                                   const ExpertMatrices& up, std::int64_t n,
                                                   std::int64_t slots);
 
+// The bytes of scratch each product below takes for n activation rows at its peak, as an arena
+// gives them (aligned_bytes): its workspace, or the q8_1 form of `in` it makes when `has_q8` is
+// false and it reads one. `in_rows` is the rows of `in` per token for the expert products (n_in),
+// and a pair of products that do not fuse counts the output it keeps for the second.
+std::size_t linear_scratch_bytes(const Backend& backend, const Matrix& matrix, std::int64_t n,
+                                 bool has_q8);
+std::size_t expert_linear_scratch_bytes(const Backend& backend, const ExpertMatrices& experts,
+                                        std::int64_t n, std::int64_t slots, std::int64_t in_rows,
+                                        bool has_q8);
+std::size_t swiglu_linear_scratch_bytes(const Backend& backend, const Matrix& gate,
+                                        const Matrix& up, std::int64_t n, bool has_q8);
+std::size_t expert_swiglu_linear_scratch_bytes(const Backend& backend, const ExpertMatrices& gate,
+                                               const ExpertMatrices& up, std::int64_t n,
+                                               std::int64_t slots, std::int64_t in_rows,
+                                               bool has_q8);
+
+// Bytes an arena gives the q8_1 form of activations F32 [n, cols] (allocate_q8).
+std::size_t aligned_q8_bytes(std::int64_t n, std::int64_t cols);
+
 // out (F32 [n, rows]) = in (F32 [n, cols]) times the matrix transposed. `q8`, when not empty, is
 // quantize(in), made once and shared by the products that read the same activations; otherwise a
 // quantized matrix quantizes `in` into `scratch` itself when it needs it. Products of more rows

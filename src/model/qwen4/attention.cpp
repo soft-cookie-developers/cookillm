@@ -16,31 +16,38 @@
 
 namespace cookillm::qwen4 {
 
-std::size_t indexer_scratch_bytes(const Config& config, std::int64_t capacity) {
-  const auto floats = static_cast<std::size_t>(config.indexer_dim) * (1 + config.indexer_heads);
-  const auto selection = static_cast<std::size_t>(
-      qsa_selection_width(config.indexer_top_k, config.compress_ratio) + 1);
-  return (floats + selection) * sizeof(float) +
-         static_cast<std::size_t>(qsa_select_workspace_bytes(1, capacity, config.compress_ratio));
-}
-
-std::size_t attention_prefill_scratch_bytes(const Backend& backend, const Config& config,
-                                            std::int64_t n, std::int64_t capacity) {
-  if (n < kLongRunTokens) {
-    return 0;
-  }
-  return static_cast<std::size_t>(attention_prefill_workspace_bytes(
-      backend, n, qsa_selection_width(config.indexer_top_k, config.compress_ratio), capacity));
-}
-
-std::int64_t attention_linear_workspace_bytes(const Backend& backend, const Attention& layer,
-                                              std::int64_t n) {
-  std::int64_t most =
-      std::max(linear_workspace_bytes(backend, layer.q, n), linear_workspace_bytes(backend, layer.o, n));
+std::size_t attention_scratch_bytes(const Backend& backend, const Attention& layer, std::int64_t n,
+                                    std::int64_t capacity, const Config& config) {
+  const std::int64_t d = config.head_dim;
+  const std::int64_t width = qsa_selection_width(config.indexer_top_k, config.compress_ratio);
+  // The query and gate, then the stacks of key, value and indexer products one after another, each
+  // product reading x's q8_1 form.
+  std::size_t most = linear_scratch_bytes(backend, layer.q, n, true);
+  std::size_t stacks = 0;
   for (const Matrix& stack : layer.kv_index) {
-    most = std::max(most, linear_workspace_bytes(backend, stack, n));
+    stacks += aligned_f32_bytes(Dims({n, stack.rows}));
+    most = std::max(most, stacks + linear_scratch_bytes(backend, stack, n, true));
   }
-  return most;
+  // Then, all held to the end: the normed query and key, the attended rows, the indexer's query,
+  // selection, counts and workspace (select_positions), and the decode workspace. A long run's
+  // prefill workspace and the output projection, which quantizes its input, come one at a time.
+  const std::size_t held =
+      aligned_f32_bytes(Dims({n, config.heads, d})) +
+      aligned_f32_bytes(Dims({n, config.kv_heads, d})) +
+      aligned_f32_bytes(Dims({n, config.heads, d})) +
+      aligned_f32_bytes(Dims({n, config.indexer_heads, config.indexer_dim})) +
+      aligned_bytes(DType::kI32, Dims({n, width})) + aligned_bytes(DType::kI32, Dims({n})) +
+      aligned_bytes(DType::kU8,
+                    Dims({qsa_select_workspace_bytes(n, capacity, config.compress_ratio)})) +
+      aligned_bytes(DType::kU8, Dims({attention_decode_workspace_bytes(n, config.heads, d)}));
+  const std::size_t run =
+      layer.prefill && n >= kLongRunTokens
+          ? aligned_bytes(DType::kU8,
+                          Dims({attention_prefill_workspace_bytes(backend, n, width, capacity)}))
+          : 0;
+  most = std::max(most,
+                  stacks + held + std::max(run, linear_scratch_bytes(backend, layer.o, n, false)));
+  return aligned_f32_bytes(Dims({n, layer.q.rows})) + most;
 }
 
 Result<Attention> load_attention(Backend& backend, DeviceArena& arena,
@@ -233,9 +240,9 @@ Status attention_decode(Backend& backend, DeviceArena& scratch, const TensorView
     TensorView index_keys;
     COOKILLM_ASSIGN_OR_RETURN(index_keys, view(2 * kv_width, Dims({n, ix_dim}), {1}));
     TensorView index_query;
-    COOKILLM_ASSIGN_OR_RETURN(index_query,
-                              view(2 * kv_width + ix_dim, Dims({n, config.indexer_heads, ix_dim}),
-                                   {ix_dim, 1}));
+    COOKILLM_ASSIGN_OR_RETURN(
+        index_query,
+        view(2 * kv_width + ix_dim, Dims({n, config.indexer_heads, ix_dim}), {ix_dim, 1}));
 
     // Each head's query values, then its gate values.
     const Dims heads({n, config.heads, d});

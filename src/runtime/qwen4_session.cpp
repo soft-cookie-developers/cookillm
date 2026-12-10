@@ -39,29 +39,47 @@ int least_step_tokens(const Qwen4Limits& limits) {
   return limits.mtp ? 2 * limits.max_seqs : limits.max_seqs;
 }
 
+Status check_block(const Qwen4Limits& limits, const qwen4::Mtp* mtp) {
+  if (limits.mtp && mtp == nullptr) {
+    return invalid("speculative steps need the multi-token prediction block");
+  }
+  return Status::ok();
+}
+
 // The trunk's scratch, or the block's where that is more: the two run one after the other.
+// check_block has passed.
 std::size_t session_scratch_bytes(const Backend& backend, const qwen4::Model& model,
-                                  const Qwen4Limits& limits) {
+                                  const Qwen4Limits& limits, const qwen4::Mtp* mtp) {
   const std::size_t trunk =
       qwen4::scratch_bytes(backend, model, limits.max_step_tokens, limits.max_tokens);
-  return limits.mtp ? std::max(trunk, Qwen4Drafts::scratch_bytes(backend, model, limits)) : trunk;
+  return limits.mtp ? std::max(trunk, Qwen4Drafts::scratch_bytes(backend, model, *mtp, limits))
+                    : trunk;
+}
+
+// memory_bytes once check_block has passed.
+std::size_t session_memory_bytes(const Backend& backend, const qwen4::Model& model,
+                                 const Qwen4Limits& limits, const qwen4::Mtp* mtp) {
+  return qwen4::cache_bytes(model.config, limits.max_seqs, limits.max_tokens, limits.kv) +
+         session_scratch_bytes(backend, model, limits, mtp) + io_bytes(model, limits) +
+         (limits.mtp ? Qwen4Drafts::memory_bytes(model, limits) : 0);
 }
 
 } // namespace
 
-std::size_t Qwen4Session::memory_bytes(const Backend& backend, const qwen4::Model& model,
-                                       const Qwen4Limits& limits) {
-  return qwen4::cache_bytes(model.config, limits.max_seqs, limits.max_tokens, limits.kv) +
-         session_scratch_bytes(backend, model, limits) + io_bytes(model, limits) +
-         (limits.mtp ? Qwen4Drafts::memory_bytes(model, limits) : 0);
+Result<std::size_t> Qwen4Session::memory_bytes(const Backend& backend, const qwen4::Model& model,
+                                               const Qwen4Limits& limits, const qwen4::Mtp* mtp) {
+  COOKILLM_RETURN_IF_ERROR(check_block(limits, mtp));
+  return session_memory_bytes(backend, model, limits, mtp);
 }
 
 Result<int> Qwen4Session::fitting_step_tokens(const Backend& backend, const qwen4::Model& model,
-                                              Qwen4Limits limits, std::size_t budget) {
+                                              Qwen4Limits limits, std::size_t budget,
+                                              const qwen4::Mtp* mtp) {
+  COOKILLM_RETURN_IF_ERROR(check_block(limits, mtp));
   return largest_fitting_step(
       [&](int step) {
         limits.max_step_tokens = step;
-        return memory_bytes(backend, model, limits);
+        return session_memory_bytes(backend, model, limits, mtp);
       },
       budget, least_step_tokens(limits), std::max(least_step_tokens(limits), limits.max_tokens));
 }
@@ -76,6 +94,7 @@ Result<Qwen4Session> Qwen4Session::create(Backend& backend, const qwen4::Model& 
                    std::to_string(limits.max_step_tokens) + " is below max_seqs " +
                    std::to_string(limits.max_seqs));
   }
+  COOKILLM_RETURN_IF_ERROR(check_block(limits, mtp));
   Result<DeviceArena> cache_arena =
       DeviceArena::create(backend.allocator(), qwen4::cache_bytes(model.config, limits.max_seqs,
                                                                   limits.max_tokens, limits.kv));
@@ -98,13 +117,10 @@ Result<Qwen4Session> Qwen4Session::create(Backend& backend, const qwen4::Model& 
                                                    Dims({limits.max_step_tokens, model.vocab()}),
                                                    backend.device()));
   Result<DeviceArena> scratch =
-      DeviceArena::create(backend.allocator(), session_scratch_bytes(backend, model, limits));
+      DeviceArena::create(backend.allocator(), session_scratch_bytes(backend, model, limits, mtp));
   COOKILLM_RETURN_IF_ERROR(scratch.status());
   std::optional<Qwen4Drafts> drafts;
   if (limits.mtp) {
-    if (mtp == nullptr) {
-      return invalid("speculative steps need the multi-token prediction block");
-    }
     COOKILLM_ASSIGN_OR_RETURN(drafts, Qwen4Drafts::create(backend, model, *mtp, limits));
   }
   COOKILLM_RETURN_IF_ERROR(backend.synchronize());

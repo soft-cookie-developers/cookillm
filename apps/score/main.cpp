@@ -127,9 +127,10 @@ Status run_qwen4(const cookillm::score::Options& options) {
   single.max_tokens = total;
   single.max_step_tokens = options.step_tokens;
   single.kv = options.kv;
-  print_memory(loaded->weights->used(),
-               cookillm::Qwen4Session::memory_bytes(*loaded->backend, loaded->model, single),
-               total);
+  std::size_t memory = 0;
+  COOKILLM_ASSIGN_OR_RETURN(
+      memory, cookillm::Qwen4Session::memory_bytes(*loaded->backend, loaded->model, single));
+  print_memory(loaded->weights->used(), memory, total);
   cookillm::Qwen4Limits limits;
   limits.max_seqs = 2;
   limits.max_tokens = total;

@@ -69,8 +69,9 @@ Status run(const std::string& gguf, const std::string& ids_path, int new_tokens,
   COOKILLM_ASSIGN_OR_RETURN(mtp_cache, qwen4::create_attention_cache(backend, cache_arena.value(),
                                                                      config, 1, capacity, kv));
 
-  const std::size_t scratch_bytes = std::max(qwen4::scratch_bytes(backend, model, n, capacity),
-                                             qwen4::mtp_scratch_bytes(backend, model, n, capacity));
+  const std::size_t scratch_bytes =
+      std::max(qwen4::scratch_bytes(backend, model, n, capacity),
+               qwen4::mtp_scratch_bytes(backend, model, mtp, n, capacity));
   Result<DeviceArena> scratch = DeviceArena::create(backend.allocator(), scratch_bytes);
   COOKILLM_RETURN_IF_ERROR(scratch.status());
   const std::size_t io_bytes = qwen4::step_input_bytes(config, n) +

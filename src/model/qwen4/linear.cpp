@@ -6,6 +6,7 @@
 #include "kernels/f32_matmul.hpp"
 #include "kernels/ggml_matmul.hpp"
 #include "kernels/ggml_matvec.hpp"
+#include "model/qwen4/state.hpp"
 
 #include <algorithm>
 #include <array>
@@ -388,6 +389,70 @@ std::int64_t expert_swiglu_linear_workspace_bytes(const Backend& backend,
   }
   return std::max(expert_linear_workspace_bytes(backend, gate, n, slots),
                   expert_linear_workspace_bytes(backend, up, n, slots));
+}
+
+std::size_t aligned_q8_bytes(std::int64_t n, std::int64_t cols) {
+  return aligned_bytes(DType::kU8, Dims({n, cols / 32 * kQ8_1BlockBytes}));
+}
+
+namespace {
+
+// What workspace() takes for `bytes`.
+std::size_t workspace_scratch_bytes(std::int64_t bytes) {
+  return aligned_bytes(DType::kU8, Dims({std::max<std::int64_t>(bytes, 1)}));
+}
+
+} // namespace
+
+std::size_t linear_scratch_bytes(const Backend& backend, const Matrix& matrix, std::int64_t n,
+                                 bool has_q8) {
+  if (!matrix.quantized()) {
+    return f32_matrix_kernel(matrix, n)
+               ? workspace_scratch_bytes(linear_workspace_bytes(backend, matrix, n))
+               : 0;
+  }
+  if (matrix_kernel(matrix.type, matrix.cols, n)) {
+    return workspace_scratch_bytes(linear_workspace_bytes(backend, matrix, n));
+  }
+  return has_q8 ? 0 : aligned_q8_bytes(n, matrix.cols);
+}
+
+std::size_t expert_linear_scratch_bytes(const Backend& backend, const ExpertMatrices& experts,
+                                        std::int64_t n, std::int64_t slots, std::int64_t in_rows,
+                                        bool has_q8) {
+  if (experts_matrix_kernel(experts.type, n)) {
+    return workspace_scratch_bytes(expert_linear_workspace_bytes(backend, experts, n, slots));
+  }
+  return has_q8 ? 0 : aligned_q8_bytes(n * in_rows, experts.cols);
+}
+
+std::size_t swiglu_linear_scratch_bytes(const Backend& backend, const Matrix& gate,
+                                        const Matrix& up, std::int64_t n, bool has_q8) {
+  if (fused_pair(gate, up)) {
+    if (matrix_kernel(gate.type, gate.cols, n)) {
+      return workspace_scratch_bytes(swiglu_linear_workspace_bytes(backend, gate, up, n));
+    }
+    return has_q8 ? 0 : aligned_q8_bytes(n, gate.cols);
+  }
+  return aligned_f32_bytes(Dims({n, gate.rows})) +
+         std::max(linear_scratch_bytes(backend, gate, n, has_q8),
+                  linear_scratch_bytes(backend, up, n, has_q8));
+}
+
+std::size_t expert_swiglu_linear_scratch_bytes(const Backend& backend, const ExpertMatrices& gate,
+                                               const ExpertMatrices& up, std::int64_t n,
+                                               std::int64_t slots, std::int64_t in_rows,
+                                               bool has_q8) {
+  if (up.type == gate.type) {
+    if (experts_matrix_kernel(gate.type, n)) {
+      return workspace_scratch_bytes(
+          expert_swiglu_linear_workspace_bytes(backend, gate, up, n, slots));
+    }
+    return has_q8 ? 0 : aligned_q8_bytes(n * in_rows, gate.cols);
+  }
+  return aligned_f32_bytes(Dims({n, slots, gate.rows})) +
+         std::max(expert_linear_scratch_bytes(backend, gate, n, slots, in_rows, has_q8),
+                  expert_linear_scratch_bytes(backend, up, n, slots, in_rows, has_q8));
 }
 
 Status linear(Backend& backend, DeviceArena& scratch, const TensorView& out, const TensorView& in,
