@@ -7,7 +7,7 @@ Source: vLLM v0.28.0, commit 2cf0a6915ce544dc493a0990f2ea38d81601128a
 (https://github.com/IST-DASLab/marlin), modified by Neural Magic and the vLLM contributors.
 Licensed under the Apache License 2.0, copied here as LICENSE.
 
-Copied unmodified:
+Copied unmodified, except for one change listed below:
 
 | Here | In vLLM |
 |---|---|
@@ -19,6 +19,14 @@ Copied unmodified:
 | include/marlin/kernel.h | csrc/libtorch_stable/quantization/marlin/kernel.h |
 | include/core/scalar_type.hpp | csrc/core/scalar_type.hpp |
 | include/marlin/gptq_marlin_repack_kernel.cuh | lines 12 to 270 of csrc/libtorch_stable/quantization/marlin/gptq_marlin_repack.cu (the kernel template only; a three-line header comment and include are added at the top) |
+
+Changed here: include/marlin/marlin_template.h has a `__syncthreads()` before
+`thread_block_reduce()` at the end of a slice, marked with a "cookiLLM:" comment. The reduction
+buffer sh_red aliases the B pipeline buffer sh_b, and the main loop's last
+`fetch_to_registers(k + 1, ...)` reads sh_b after the last barrier, so one warp's reduction writes
+raced another warp's look-ahead read (compute-sanitizer racecheck, issue #13). The read is
+discarded, so results are unchanged; the barrier orders the accesses. vLLM main still has the
+same code as of 2026-12-07. Carry the change forward when updating.
 
 Added here: shim/torch/headeronly/util/Exception.h, which supplies the STD_TORCH_CHECK macro
 scalar_type.hpp expects without depending on PyTorch.
@@ -38,4 +46,5 @@ Adapted into cookiLLM's own sources, with a header naming the origin in each fil
 Build flags: the Marlin sources are compiled with --expt-relaxed-constexpr and
 -static-global-template-stub=false, as vLLM compiles them (see CMakeLists.txt here).
 
-To update, copy the same files from a newer vLLM tag, keep the shim, and rebuild the gpu preset.
+To update, copy the same files from a newer vLLM tag, keep the shim, reapply the change above if
+upstream has not made it, and rebuild the gpu preset.
