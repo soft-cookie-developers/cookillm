@@ -11,6 +11,10 @@ namespace cookillm {
 // Exact conversion of a binary16 bit pattern to float, including subnormals, infinities and NaN.
 float f16_bits_to_float(std::uint16_t bits);
 
+// Rounds a float to the nearest binary16, ties to even, as CUDA's __float2half_rn does: subnormal
+// results included, overflow to infinity, NaN stays NaN.
+std::uint16_t float_to_f16_bits(float value);
+
 // The bfloat16 conversions are inline: host kernels call them once or twice per element.
 
 // Exact conversion of a bfloat16 bit pattern to float.

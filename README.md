@@ -19,6 +19,10 @@ and set `COOKILLM_MODEL_DIR`. Without it those tests are skipped. The GGUF listi
 `COOKILLM_GGUF_PATH` (the first file of the checkpoint), `COOKILLM_GGUF_PY_DIR` (llama.cpp's
 `gguf-py`) and `COOKILLM_REF_PYTHON` (a Python with numpy).
 
+The GPU tests of the quantized matrix-vector kernels compare against llama.cpp's own CUDA kernels.
+Set `COOKILLM_LLAMA_CPP_DIR` to a CUDA build of llama.cpp and run `tools/ref/make_mmvq_refs.sh`,
+which uses the GPU.
+
 ## Inspect a checkpoint
 
 ```bash
