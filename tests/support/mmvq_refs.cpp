@@ -91,6 +91,7 @@ Result<std::vector<MmvqRef>> load_mmvq_refs() {
       return Status(StatusCode::kParseError, manifest_path.string() + ": unknown type");
     }
     ref.type = *type;
+    const std::string stem = manifest.at("stem").get<std::string>();
     ref.tensor = manifest.at("tensor").get<std::string>();
     ref.cols = manifest.at("cols").get<std::int64_t>();
     ref.rows = manifest.at("rows").get<std::int64_t>();
@@ -102,7 +103,7 @@ Result<std::vector<MmvqRef>> load_mmvq_refs() {
       const auto cols = n.get<std::int64_t>();
       MmvqCase c;
       COOKILLM_ASSIGN_OR_RETURN(
-          c, read_case(dir / (type_name + ".plain.n" + std::to_string(cols)), 1, cols));
+          c, read_case(dir / (stem + ".plain.n" + std::to_string(cols)), 1, cols));
       ref.plain.push_back(std::move(c));
     }
 
@@ -125,10 +126,9 @@ Result<std::vector<MmvqRef>> load_mmvq_refs() {
         const auto n_in = c_json.at("in").get<std::int64_t>();
         const auto tokens = c_json.at("tokens").get<std::int64_t>();
         MmvqCase c;
-        COOKILLM_ASSIGN_OR_RETURN(
-            c, read_case(dir / (type_name + ".experts.in" + std::to_string(n_in) + ".t" +
-                                std::to_string(tokens)),
-                         n_in, tokens));
+        COOKILLM_ASSIGN_OR_RETURN(c, read_case(dir / (stem + ".experts.in" + std::to_string(n_in) +
+                                                      ".t" + std::to_string(tokens)),
+                                               n_in, tokens));
         c.ids = c_json.at("ids").get<std::vector<std::int32_t>>();
         ref.expert_cases.push_back(std::move(c));
       }
