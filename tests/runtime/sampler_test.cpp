@@ -1,10 +1,15 @@
 #include "runtime/sampler.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
+#include <numeric>
+#include <random>
+#include <span>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -185,6 +190,153 @@ TEST(Sampler, RepeatsItsDrawsForOneSeed) {
   }
   EXPECT_EQ(from_a, from_b);
   EXPECT_NE(from_a, from_c);
+}
+
+// The sampler as it was before #75, which fully sorted the vocabulary: the reference the partial
+// ordering must reproduce draw for draw when no two probabilities are equal.
+class SortingReference {
+public:
+  explicit SortingReference(const SamplingParams& params)
+      : params_(params), generator_(params.seed) {}
+
+  std::int32_t choose(std::span<const float> logits, std::int32_t draft) {
+    const double temperature = params_.temperature;
+    const double top = *std::max_element(logits.begin(), logits.end()) / temperature;
+    std::vector<double> probs(logits.size());
+    double total = 0.0;
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+      probs[i] = std::exp(logits[i] / temperature - top);
+      total += probs[i];
+    }
+    std::vector<std::int32_t> order(logits.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](std::int32_t a, std::int32_t b) {
+      return probs[static_cast<std::size_t>(a)] < probs[static_cast<std::size_t>(b)];
+    });
+    std::size_t first = 0;
+    const auto prob_at = [&](std::size_t i) { return probs[static_cast<std::size_t>(order[i])]; };
+    if (params_.top_k > 0 && static_cast<std::size_t>(params_.top_k) < order.size()) {
+      first = order.size() - static_cast<std::size_t>(params_.top_k);
+      while (first > 0 && prob_at(first - 1) == prob_at(first)) {
+        --first;
+      }
+      total = 0.0;
+      for (std::size_t i = first; i < order.size(); ++i) {
+        total += prob_at(i);
+      }
+    }
+    if (params_.top_p < 1.0f) {
+      const double cut = (1.0 - static_cast<double>(params_.top_p)) * total;
+      double cumulative = 0.0;
+      while (first + 1 < order.size()) {
+        cumulative += prob_at(first);
+        if (cumulative > cut) {
+          break;
+        }
+        ++first;
+      }
+    }
+    double kept = 0.0;
+    for (std::size_t i = first; i < order.size(); ++i) {
+      kept += prob_at(i);
+    }
+    double left_out = 0.0;
+    if (draft >= 0) {
+      const auto at =
+          std::find(order.begin() + static_cast<std::ptrdiff_t>(first), order.end(), draft);
+      if (at != order.end()) {
+        const double p = probs[static_cast<std::size_t>(draft)];
+        if (std::uniform_real_distribution<double>(0.0, kept)(generator_) < p || kept - p <= 0.0) {
+          return draft;
+        }
+        left_out = p;
+      }
+    }
+    double draw = std::uniform_real_distribution<double>(0.0, kept - left_out)(generator_);
+    std::int32_t last = -1;
+    for (std::size_t i = order.size(); i-- > first;) {
+      if (left_out > 0.0 && order[i] == draft) {
+        continue;
+      }
+      last = order[i];
+      draw -= prob_at(i);
+      if (draw < 0.0) {
+        return order[i];
+      }
+    }
+    return last;
+  }
+
+private:
+  SamplingParams params_;
+  std::mt19937_64 generator_;
+};
+
+TEST(Sampler, OrdersOnlyTheHeadAndDrawsAsAFullSortDid) {
+  // A vocabulary of the model's size with distinct logits spread like a model's, every profile
+  // the engine serves, with and without drafts: each draw equals the full sort's.
+  constexpr std::size_t kVocab = 248320;
+  std::mt19937 rng(5);
+  std::normal_distribution<float> normal(0.0f, 2.5f);
+  struct Profile {
+    float temperature, top_p;
+    int top_k;
+  };
+  const Profile profiles[] = {{1.0f, 0.95f, 20}, {0.7f, 0.8f, 20}, {1.0f, 1.0f, 20},
+                              {0.6f, 0.9f, 50},  {1.0f, 0.95f, 0}, {1.0f, 1.0f, 0},
+                              {1.5f, 0.5f, 0},   {1.0f, 0.95f, 1}};
+  for (const Profile& profile : profiles) {
+    SamplingParams params;
+    params.temperature = profile.temperature;
+    params.top_p = profile.top_p;
+    params.top_k = profile.top_k;
+    params.seed = 99;
+    Sampler sampler = Sampler::create(params).value();
+    SortingReference reference(params);
+    for (int row = 0; row < 24; ++row) {
+      std::vector<float> logits(kVocab);
+      for (float& logit : logits) {
+        logit = normal(rng);
+      }
+      // A peaked row now and then, as after a confident token.
+      if (row % 3 == 0) {
+        logits[static_cast<std::size_t>(row) * 7] += 12.0f;
+      }
+      // No draft, the most probable token, or one from the middle of the head.
+      std::int32_t draft = -1;
+      if (row % 3 == 1) {
+        draft = static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) -
+                                          logits.begin());
+      } else if (row % 3 == 2) {
+        std::vector<float> sorted = logits;
+        std::nth_element(sorted.begin(), sorted.begin() + 5, sorted.end(), std::greater<>());
+        draft = static_cast<std::int32_t>(std::find(logits.begin(), logits.end(), sorted[5]) -
+                                          logits.begin());
+      }
+      EXPECT_EQ(sampler.sample_with_draft(logits, draft).value(), reference.choose(logits, draft))
+          << "temperature " << profile.temperature << ", top_p " << profile.top_p << ", top_k "
+          << profile.top_k << ", row " << row;
+    }
+  }
+}
+
+TEST(Sampler, BreaksTiesByTokenId) {
+  // Four equal tokens and top-k 2: the two of lowest id are the head, and the others, as probable
+  // as the second, stay with it.
+  const std::vector<float> logits = {0.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+  SamplingParams params;
+  params.temperature = 1.0f;
+  params.top_k = 2;
+  params.seed = 3;
+  Sampler sampler = Sampler::create(params).value();
+  std::map<std::int32_t, int> seen;
+  for (int i = 0; i < 4000; ++i) {
+    ++seen[sampler.sample(logits).value()];
+  }
+  EXPECT_EQ(seen.count(0), 0u);
+  for (const std::int32_t token : {1, 2, 3, 4}) {
+    EXPECT_GT(seen[token], 800) << token;
+  }
 }
 
 } // namespace
