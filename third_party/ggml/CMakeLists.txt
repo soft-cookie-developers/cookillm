@@ -1,9 +1,11 @@
-# llama.cpp's MMQ kernels and the helpers they launch with, from the unmodified ggml-cuda sources in
-# upstream/. shim/ supplies the runtime functions llama.cpp defines in files that are not vendored
-# (see README.md). Built as llama.cpp builds them: C++17, -use_fast_math and -extended-lambda, for
-# the architectures of this build. SYSTEM, so the vendored code is not held to this project's
-# warning flags. Every block type's MMQ instance is built, as mmq.cu dispatches to all of them.
+# llama.cpp's MMQ kernels, its chunked gated delta rule, and the helpers they launch with, from the
+# unmodified ggml-cuda sources in upstream/. shim/ supplies the runtime functions llama.cpp defines
+# in files that are not vendored (see README.md). Built as llama.cpp builds them: C++17,
+# -use_fast_math and -extended-lambda, for the architectures of this build. SYSTEM, so the vendored
+# code is not held to this project's warning flags. Every block type's MMQ instance is built, as
+# mmq.cu dispatches to all of them.
 add_library(cookillm_ggml_cuda STATIC
+  upstream/src/ggml-cuda/gated-delta-net-mma.cu
   upstream/src/ggml-cuda/mmid.cu
   upstream/src/ggml-cuda/mmq.cu
   upstream/src/ggml-cuda/mmq-few.cu

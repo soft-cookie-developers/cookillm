@@ -72,6 +72,7 @@ add_library(cookillm_kernels STATIC
   kernels/moe_routing.cpp
   kernels/qsa_indexer.cpp
   kernels/gated_delta_f32.cpp
+  kernels/gated_delta_chunked.cpp
   kernels/attention_f16kv.cpp
   kernels/ngram_embedding.cpp
   kernels/host/dequant_int4.cpp
@@ -124,6 +125,7 @@ if(COOKILLM_ENABLE_CUDA)
     kernels/cuda/moe_routing.cu
     kernels/cuda/qsa_indexer.cu
     kernels/cuda/gated_delta_f32.cu
+    kernels/cuda/gated_delta_chunked.cu
     kernels/cuda/attention_f16kv.cu
     kernels/cuda/ngram_embedding.cu
     kernels/cuda/marlin/marlin_gemm.cu
@@ -134,10 +136,11 @@ if(COOKILLM_ENABLE_CUDA)
     kernels/cuda/marlin/marlin_kernels_m4.cu)
   target_link_libraries(cookillm_kernels PUBLIC cookillm_core_cuda PRIVATE cookillm_marlin
                                                                           cookillm_ggml_cuda)
-  # The ported llama.cpp matrix-vector kernels and the SwiGLU after llama.cpp's matrix kernels round
-  # as llama.cpp's build does, which compiles its CUDA code with -use_fast_math (approximate
-  # division, subnormals flushed to zero).
+  # The ported llama.cpp matrix-vector kernels, the SwiGLU after llama.cpp's matrix kernels and the
+  # inputs of its chunked gated delta rule round as llama.cpp's build does, which compiles its CUDA
+  # code with -use_fast_math (approximate division and math functions, subnormals flushed to zero).
   set_source_files_properties(kernels/cuda/ggml_matvec.cu kernels/cuda/ggml_matmul.cu
+                              kernels/cuda/gated_delta_chunked.cu
                               PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math>")
 endif()
 
@@ -163,6 +166,7 @@ add_library(cookillm_qwen4 STATIC
   model/qwen4/attention.cpp
   model/qwen4/moe.cpp
   model/qwen4/ngram.cpp
+  model/qwen4/step.cpp
   model/qwen4/model.cpp)
 target_link_libraries(cookillm_qwen4
   PUBLIC cookillm_core cookillm_io cookillm_kernels

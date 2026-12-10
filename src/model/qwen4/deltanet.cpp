@@ -2,6 +2,7 @@
 
 #include "core/allocator.hpp"
 #include "kernels/f32_norm.hpp"
+#include "kernels/gated_delta_chunked.hpp"
 #include "kernels/gated_delta_f32.hpp"
 #include "model/qwen4/state.hpp"
 
@@ -29,6 +30,9 @@ Result<DeltaNet> load_deltanet(Backend& backend, DeviceArena& arena,
                                              Dims({config.delta_head_dim})));
   COOKILLM_ASSIGN_OR_RETURN(d.out, load_matrix(backend, arena, checkpoint, p + "ssm_out.weight",
                                                config.hidden, config.value_width()));
+  // Asked here, while nothing records: the first ask sets the kernel up on the device.
+  d.chunked = gated_delta_chunked_supported(backend, config.key_heads, config.value_heads,
+                                            config.delta_head_dim);
   return d;
 }
 
@@ -40,6 +44,51 @@ Dims conv_state_shape(const Config& config, std::int64_t slots) {
 
 Dims recurrent_state_shape(const Config& config, std::int64_t slots) {
   return Dims({slots, config.value_heads, config.delta_head_dim, config.delta_head_dim});
+}
+
+// The gated delta rule over the step's rows into core: each long run at once by the chunked rule
+// where the layer has it, the other rows token by token. Runs own distinct slots, so the order of
+// the launches does not matter.
+Status gated_delta(Backend& backend, DeviceArena& scratch, const TensorView& core,
+                   const TensorView& conv, const TensorView& beta_alpha, const DeltaNet& layer,
+                   const DeltaNetState& state, const Step& step, const Config& config) {
+  const auto rows = [&](std::int64_t start, std::int64_t count) -> Status {
+    if (count == 0) {
+      return Status::ok();
+    }
+    TensorView out, c, ba, slots;
+    COOKILLM_ASSIGN_OR_RETURN(out, core.narrow(0, start, count));
+    COOKILLM_ASSIGN_OR_RETURN(c, conv.narrow(0, start, count));
+    COOKILLM_ASSIGN_OR_RETURN(ba, beta_alpha.narrow(0, start, count));
+    COOKILLM_ASSIGN_OR_RETURN(slots, step.slots.narrow(0, start, count));
+    return gated_delta_step_f32(backend, out, c, ba, layer.dt_bias, layer.a, state.recurrent, slots,
+                                config.key_heads, config.rms_eps);
+  };
+  if (!layer.chunked) {
+    return rows(0, step.n);
+  }
+  std::int64_t next = 0;
+  for (const Run& run : step.long_runs) {
+    COOKILLM_RETURN_IF_ERROR(rows(next, run.start - next));
+    TensorView out, c, ba, slots;
+    COOKILLM_ASSIGN_OR_RETURN(out, core.narrow(0, run.start, run.count));
+    COOKILLM_ASSIGN_OR_RETURN(c, conv.narrow(0, run.start, run.count));
+    COOKILLM_ASSIGN_OR_RETURN(ba, beta_alpha.narrow(0, run.start, run.count));
+    COOKILLM_ASSIGN_OR_RETURN(slots, step.slots.narrow(0, run.start, run.count));
+    const DeviceArena::Mark before = scratch.mark();
+    const Status status = [&]() -> Status {
+      const std::int64_t bytes = gated_delta_chunked_workspace_bytes(
+          run.count, config.key_heads, config.value_heads, config.delta_head_dim);
+      TensorView workspace;
+      COOKILLM_ASSIGN_OR_RETURN(workspace, allocate(backend, scratch, DType::kU8, Dims({bytes})));
+      return gated_delta_chunked_f32(backend, out, c, ba, layer.dt_bias, layer.a, state.recurrent,
+                                     slots, config.key_heads, config.rms_eps, workspace);
+    }();
+    COOKILLM_RETURN_IF_ERROR(scratch.release_to(before));
+    COOKILLM_RETURN_IF_ERROR(status);
+    next = run.start + run.count;
+  }
+  return rows(next, step.n - next);
 }
 
 } // namespace
@@ -56,6 +105,14 @@ Result<DeltaNetState> create_deltanet_state(Backend& backend, DeviceArena& arena
 std::size_t deltanet_state_bytes(const Config& config, std::int64_t slots) {
   return aligned_f32_bytes(conv_state_shape(config, slots)) +
          aligned_f32_bytes(recurrent_state_shape(config, slots));
+}
+
+std::size_t deltanet_workspace_bytes(const Config& config, std::int64_t n) {
+  if (n < kGatedDeltaChunkedMinTokens) {
+    return 0;
+  }
+  return static_cast<std::size_t>(gated_delta_chunked_workspace_bytes(
+      n, config.key_heads, config.value_heads, config.delta_head_dim));
 }
 
 Status deltanet_decode(Backend& backend, DeviceArena& scratch, const TensorView& out,
@@ -85,9 +142,8 @@ Status deltanet_decode(Backend& backend, DeviceArena& scratch, const TensorView&
     const Dims heads({n, config.value_heads, config.delta_head_dim});
     TensorView core;
     COOKILLM_ASSIGN_OR_RETURN(core, allocate(backend, scratch, DType::kF32, heads));
-    COOKILLM_RETURN_IF_ERROR(gated_delta_step_f32(backend, core, conv, beta_alpha, layer.dt_bias,
-                                                  layer.a, state.recurrent, step.slots,
-                                                  config.key_heads, config.rms_eps));
+    COOKILLM_RETURN_IF_ERROR(
+        gated_delta(backend, scratch, core, conv, beta_alpha, layer, state, step, config));
 
     // z: the value-width rows after the qkv rows, viewed per value head.
     TensorView z;

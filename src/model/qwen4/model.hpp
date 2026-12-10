@@ -23,6 +23,7 @@
 #include "model/qwen4/linear.hpp"
 #include "model/qwen4/moe.hpp"
 #include "model/qwen4/ngram.hpp"
+#include "model/qwen4/step.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -99,7 +100,8 @@ struct HostStep {
   std::vector<std::int32_t> tokens;
   std::vector<std::int32_t> slots;
   std::vector<std::int32_t> positions;
-  std::vector<float> ngram; // F32 [n, ngram width]; empty without an n-gram block
+  std::vector<float> ngram;   // F32 [n, ngram width]; empty without an n-gram block
+  std::vector<Run> long_runs; // the runs of at least kLongRunTokens rows, in order
 };
 
 // The device copies of a step's inputs: tokens, slots and positions I32 [n], and the n-gram
@@ -129,10 +131,13 @@ std::size_t scratch_bytes(const Backend& backend, const Model& model, std::int64
                           std::int64_t capacity);
 
 // Queues writing the step's tokens to `cache` and their logits (F32 [n, vocab]) to `logits`.
+// `long_runs` are the step's runs of at least kLongRunTokens rows, as prepare_step found them; the
+// launches depend on them, so a recording of this call is valid for steps with the same ones.
 // Intermediate memory comes from `scratch` and is given back before returning; at the same
 // starting mark it is the same memory every time.
 Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& logits,
-                    const StepInputs& inputs, const Model& model, const Cache& cache);
+                    const StepInputs& inputs, std::span<const Run> long_runs, const Model& model,
+                    const Cache& cache);
 
 // prepare_step, upload_step and enqueue_step with inputs from `scratch`, then waits for the
 // backend. `scratch` needs scratch_bytes plus step_input_bytes for the rows.

@@ -1,8 +1,8 @@
 # ggml, from llama.cpp
 
-Block layouts, lookup tables and quantized kernels for the weight formats GGUF files use, and
+Block layouts, lookup tables and quantized kernels for the weight formats GGUF files use,
 llama.cpp's CUDA matrix kernels (MMQ) for products with more columns than a matrix-vector kernel
-takes.
+takes, and its chunked gated delta rule for prompt runs.
 
 Source: llama.cpp commit 7c02357ab206c079d3aa1a7b58fb8319126ac7c4
 (https://github.com/ggml-org/llama.cpp). Copyright (c) 2023-2026 The ggml authors. Licensed under
@@ -17,12 +17,14 @@ Copied unmodified:
 | upstream/src/{ggml-impl.h, ggml-common.h} | ggml/src/ (same names) |
 | upstream/src/ggml-cuda/{common.cuh, convert.cuh, cp-async.cuh, mma.cuh, mmvq.cuh, unary.cuh, vecdotq.cuh} | ggml/src/ggml-cuda/ (same names) |
 | upstream/src/ggml-cuda/{mmid.cu, mmid.cuh, mmq.cu, mmq.cuh, mmq-few.cu, mmq-few.cuh, mmq-load-tiles.cuh, mmq-vec-dot.cuh, mmq-config-*.cuh, quantize.cu, quantize.cuh} | ggml/src/ggml-cuda/ (same names) |
+| upstream/src/ggml-cuda/{gated-delta-net-mma.cu, gated-delta-net-mma.cuh} | ggml/src/ggml-cuda/ (same names) |
 | upstream/src/ggml-cuda/vendors/cuda.h | ggml/src/ggml-cuda/vendors/cuda.h |
 | upstream/src/ggml-cuda/template-instances/mmq-instance-*.cu (22 files) | ggml/src/ggml-cuda/template-instances/ (same names) |
 
-The upstream/ tree is the include closure of mmq.cu, mmq-few.cu, mmid.cu and quantize.cu (as
-`nvcc -M` lists it), kept in llama.cpp's layout so its relative includes resolve. CMakeLists.txt
-here builds those four files and the instances into the static library cookillm_ggml_cuda,
+The upstream/ tree is the include closure of mmq.cu, mmq-few.cu, mmid.cu, quantize.cu and
+gated-delta-net-mma.cu (as `nvcc -M` lists it), kept in llama.cpp's layout so its relative includes
+resolve. CMakeLists.txt here builds those five files and the instances into the static library
+cookillm_ggml_cuda,
 compiled with -use_fast_math and -extended-lambda as llama.cpp compiles them.
 
 Added here, in shim/, are the pieces of ggml.c, ggml-backend and ggml-cuda.cu those files call,
@@ -61,7 +63,12 @@ Adapted into cookiLLM's own sources, with a header naming the origin in each fil
   ggml-cuda.cu and fusion.cu) make, re-expressed over ggml_tensor descriptors of cookiLLM's
   tensors, then the vendored entry points called as they are. The SwiGLU after an unfused pair is
   unary_gated_op_kernel of unary.cu for contiguous floats.
+- src/kernels/cuda/gated_delta_chunked.cu: the inputs llama.cpp's qwen4exp graph computes for its
+  gated delta rule (the l2 norm of q and k as rms_norm and scale of norm.cu, sigmoid, and the
+  softplus gate of unary.cu and binbcast.cu) in one kernel with the same arithmetic, then
+  ggml_cuda_gdn_mma_launch called as it is, on a copy of the sequence's state as llama.cpp's
+  graph copies it.
 
 To update, copy the files above from a newer llama.cpp commit (rerun `nvcc -M` on the four
-sources for new includes), keep the shim in step with what they call, and rerun the matrix
-references (tools/ref/make_mmq_refs.sh) and the gpu tests.
+sources for new includes), keep the shim in step with what they call, and rerun the references
+(tools/ref/make_mmq_refs.sh, tools/ref/make_gdn_refs.sh) and the gpu tests.

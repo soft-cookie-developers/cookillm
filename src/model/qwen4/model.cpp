@@ -236,7 +236,7 @@ std::size_t scratch_bytes(const Backend& backend, const Model& model, std::int64
   return static_cast<std::size_t>(n) *
              (per_row + attention_workspace + normed + indexer_scratch_bytes(config, capacity)) +
          static_cast<std::size_t>(products_workspace_bytes(backend, model, n)) +
-         64 * kAllocationAlignment;
+         deltanet_workspace_bytes(config, n) + 64 * kAllocationAlignment;
 }
 
 Result<HostStep> prepare_step(std::span<const StepRow> rows, const Model& model,
@@ -276,6 +276,7 @@ Result<HostStep> prepare_step(std::span<const StepRow> rows, const Model& model,
       host.ngram.insert(host.ngram.end(), e.begin(), e.end());
     }
   }
+  host.long_runs = find_long_runs(host.slots);
   return host;
 }
 
@@ -320,7 +321,8 @@ Status upload_step(Backend& backend, const HostStep& host, const StepInputs& inp
 }
 
 Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& logits,
-                    const StepInputs& inputs, const Model& model, const Cache& cache) {
+                    const StepInputs& inputs, std::span<const Run> long_runs, const Model& model,
+                    const Cache& cache) {
   const Config& config = model.config;
   const std::int64_t n = logits.rank() == 2 ? logits.shape()[0] : 0;
   if (logits.dtype() != DType::kF32 || logits.shape() != Dims({n, model.vocab()}) || n == 0 ||
@@ -330,12 +332,22 @@ Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& lo
     return invalid("logits must be F32 [n, " + std::to_string(model.vocab()) +
                    "] for the n rows of the step inputs");
   }
+  std::int64_t next_row = 0;
+  for (const Run& run : long_runs) {
+    if (run.start < next_row || run.count < kLongRunTokens || run.start + run.count > n) {
+      return invalid("the long runs must be in order, apart, within the step's " +
+                     std::to_string(n) + " rows and of at least " + std::to_string(kLongRunTokens) +
+                     " rows each");
+    }
+    next_row = run.start + run.count;
+  }
   const DeviceArena::Mark before = scratch.mark();
   const Status status = [&]() -> Status {
     Step step;
     step.n = n;
     step.slots = inputs.slots;
     step.positions = inputs.positions;
+    step.long_runs = long_runs;
 
     const Dims hidden({n, config.hidden});
     TensorView x;
@@ -436,7 +448,7 @@ Status decode(Backend& backend, DeviceArena& scratch, const TensorView& logits,
     COOKILLM_ASSIGN_OR_RETURN(inputs, allocate_step_inputs(backend, scratch, model.config,
                                                            static_cast<std::int64_t>(rows.size())));
     COOKILLM_RETURN_IF_ERROR(upload_step(backend, host, inputs));
-    return enqueue_step(backend, scratch, logits, inputs, model, cache);
+    return enqueue_step(backend, scratch, logits, inputs, host.long_runs, model, cache);
   }();
   // `host` is read by the copies until the backend is done.
   const Status synced = backend.synchronize();
