@@ -2,6 +2,7 @@
 // "gpu", because the GPU is normally busy serving: run them only in an agreed window.
 
 #include "core/cuda_backend.hpp"
+#include "core/cuda_check.hpp"
 #include "core/device_arena.hpp"
 #include "core/host_backend.hpp"
 #include "io/checkpoint.hpp"
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -53,6 +55,55 @@ TEST(CudaBackend, RoundTripsBytesThroughAnArena) {
 // Tests in the CudaApiErrors suite make a CUDA API call fail on purpose. tools/gpu/memcheck.sh runs
 // them in their own compute-sanitizer pass with API error reports off, so that the error they
 // expect is not counted while every other test still runs with API errors reported.
+TEST(CudaBackend, ReplaysRecordedWorkOnTheMemoryItRecorded) {
+  CudaBackend backend = CudaBackend::create().value();
+  ASSERT_TRUE(backend.can_record());
+  DeviceArena arena = DeviceArena::create(backend.allocator(), std::size_t{1} << 20).value();
+  void* buffer = arena.allocate(4096).value();
+  void* source = arena.allocate(16).value();
+  const std::vector<std::uint8_t> marker(16, 0xab);
+  ASSERT_TRUE(backend.copy_to_device(source, marker.data(), marker.size()).is_ok());
+  ASSERT_TRUE(backend.synchronize().is_ok());
+
+  // Zero the buffer, then copy the marker device to device into its start.
+  std::unique_ptr<Recording> recording;
+  {
+    Result<std::unique_ptr<Recording>> recorded = backend.record([&]() -> Status {
+      COOKILLM_RETURN_IF_ERROR(backend.fill_zero(buffer, 4096));
+      return cuda_status(
+          cudaMemcpyAsync(buffer, source, 16, cudaMemcpyDeviceToDevice, backend.stream()),
+          "cudaMemcpyAsync", __FILE__, __LINE__);
+    });
+    ASSERT_TRUE(recorded.is_ok()) << recorded.status().to_string();
+    recording = std::move(recorded).value();
+  }
+  std::vector<std::uint8_t> back(4096);
+  for (int run = 0; run < 2; ++run) {
+    // Recording ran nothing: whatever is in the buffer stays until the replay.
+    const std::vector<std::uint8_t> filler(4096, static_cast<std::uint8_t>(run + 1));
+    ASSERT_TRUE(backend.copy_to_device(buffer, filler.data(), filler.size()).is_ok());
+    ASSERT_TRUE(backend.synchronize().is_ok());
+    ASSERT_TRUE(backend.replay(*recording).is_ok());
+    ASSERT_TRUE(backend.copy_to_host(back.data(), buffer, back.size()).is_ok());
+    ASSERT_TRUE(backend.synchronize().is_ok());
+    EXPECT_TRUE(
+        std::all_of(back.begin(), back.begin() + 16, [](std::uint8_t b) { return b == 0xab; }));
+    EXPECT_TRUE(std::all_of(back.begin() + 16, back.end(), [](std::uint8_t b) { return b == 0; }));
+  }
+}
+
+TEST(CudaBackend, AFailedRecordingLeavesTheStreamUsable) {
+  CudaBackend backend = CudaBackend::create().value();
+  const Result<std::unique_ptr<Recording>> recorded = backend.record(
+      []() -> Status { return Status(StatusCode::kInvalidArgument, "refused on purpose"); });
+  ASSERT_FALSE(recorded.is_ok());
+  EXPECT_EQ(recorded.status().message(), "refused on purpose");
+  DeviceArena arena = DeviceArena::create(backend.allocator(), std::size_t{1} << 20).value();
+  void* buffer = arena.allocate(64).value();
+  EXPECT_TRUE(backend.fill_zero(buffer, 64).is_ok());
+  EXPECT_TRUE(backend.synchronize().is_ok());
+}
+
 TEST(CudaApiErrors, ReportsAnOversizedAllocation) {
   CudaBackend backend = CudaBackend::create().value();
   const Status status = DeviceArena::create(backend.allocator(), std::size_t{1} << 40).status();

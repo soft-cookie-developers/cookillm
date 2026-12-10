@@ -45,16 +45,6 @@ std::size_t loaded_bytes(const GgufTensorInfo& info, const Config& config) {
   return 0;
 }
 
-Result<TensorView> upload_i32(Backend& backend, DeviceArena& scratch,
-                              const std::vector<std::int32_t>& values) {
-  TensorView view;
-  COOKILLM_ASSIGN_OR_RETURN(view, allocate(backend, scratch, DType::kI32,
-                                           Dims({static_cast<std::int64_t>(values.size())})));
-  COOKILLM_RETURN_IF_ERROR(
-      backend.copy_to_device(view.data(), values.data(), values.size() * sizeof(std::int32_t)));
-  return view;
-}
-
 } // namespace
 
 Result<std::size_t> model_weight_bytes(const GgufCheckpoint& checkpoint, const Config& config) {
@@ -172,10 +162,10 @@ Status clear_slot(Backend& backend, const Cache& cache, std::int64_t slot) {
 }
 
 std::size_t scratch_bytes(const Config& config, std::int64_t n) {
-  // The logits, then a bound on what the largest block holds at once: the mixer's normed streams
-  // and gate, or the experts' gate, up and down outputs with their q8_1 forms, each a few times
-  // the hyper-connection width per token, with an allocation's alignment for each of the few
-  // dozen tensors a block allocates.
+  // A bound on what the largest block holds at once: the mixer's normed streams and gate, or the
+  // experts' gate, up and down outputs with their q8_1 forms, each a few times the
+  // hyper-connection width per token, with an allocation's alignment for each of the few dozen
+  // tensors a block allocates.
   const auto hc_width = static_cast<std::size_t>(config.hc) * config.hidden;
   const auto expert_width =
       static_cast<std::size_t>(config.experts_used) * (2 * config.expert_ffn + config.hidden);
@@ -183,25 +173,13 @@ std::size_t scratch_bytes(const Config& config, std::int64_t n) {
       4 * sizeof(float) *
       (4 * hc_width + 2 * expert_width + static_cast<std::size_t>(config.conv_channels()) +
        static_cast<std::size_t>(config.value_width()));
-  return aligned(static_cast<std::size_t>(n) * static_cast<std::size_t>(config.vocab) *
-                 sizeof(float)) +
-         static_cast<std::size_t>(n) * per_row + 64 * kAllocationAlignment;
+  return static_cast<std::size_t>(n) * per_row + 64 * kAllocationAlignment;
 }
 
-Status decode(Backend& backend, DeviceArena& scratch, const TensorView& logits,
-              std::span<const StepRow> rows, const Model& model, const Cache& cache) {
+Result<HostStep> prepare_step(std::span<const StepRow> rows, const Model& model,
+                              const Cache& cache) {
   const Config& config = model.config;
-  const auto n = static_cast<std::int64_t>(rows.size());
-  if (n == 0) {
-    return Status::ok();
-  }
-  if (logits.dtype() != DType::kF32 || logits.shape() != Dims({n, model.vocab()})) {
-    return invalid("logits must be F32 [" + std::to_string(n) + ", " +
-                   std::to_string(model.vocab()) + "]");
-  }
-  std::vector<std::int32_t> tokens;
-  std::vector<std::int32_t> slots;
-  std::vector<std::int32_t> positions;
+  HostStep host;
   for (const StepRow& row : rows) {
     if (row.slot < 0 || row.slot >= cache.slots) {
       return invalid("slot " + std::to_string(row.slot) + " is outside the cache");
@@ -216,27 +194,80 @@ Status decode(Backend& backend, DeviceArena& scratch, const TensorView& logits,
     if (row.token < 0 || row.token >= model.vocab()) {
       return invalid("token " + std::to_string(row.token) + " is outside the vocabulary");
     }
-    tokens.push_back(row.token);
-    slots.push_back(row.slot);
-    positions.push_back(row.position);
+    host.tokens.push_back(row.token);
+    host.slots.push_back(row.slot);
+    host.positions.push_back(row.position);
+    if (model.ngram) {
+      const std::vector<std::int32_t> table_rows = ngram_rows(row.token, row.history, config.ngram);
+      const std::vector<float> e = ngram_embedding(table_rows, *model.ngram, config.ngram);
+      host.ngram.insert(host.ngram.end(), e.begin(), e.end());
+    }
   }
+  return host;
+}
 
-  const Device device = backend.device();
+std::size_t step_input_bytes(const Config& config, std::int64_t n) {
+  const auto rows = static_cast<std::size_t>(n);
+  std::size_t total = 3 * aligned(rows * sizeof(std::int32_t));
+  if (config.ngram.layer >= 0) {
+    total += aligned(rows * static_cast<std::size_t>(config.ngram.width()) * sizeof(float));
+  }
+  return total;
+}
+
+Result<StepInputs> allocate_step_inputs(Backend& backend, DeviceArena& arena, const Config& config,
+                                        std::int64_t n) {
+  StepInputs inputs;
+  COOKILLM_ASSIGN_OR_RETURN(inputs.tokens, allocate(backend, arena, DType::kI32, Dims({n})));
+  COOKILLM_ASSIGN_OR_RETURN(inputs.slots, allocate(backend, arena, DType::kI32, Dims({n})));
+  COOKILLM_ASSIGN_OR_RETURN(inputs.positions, allocate(backend, arena, DType::kI32, Dims({n})));
+  if (config.ngram.layer >= 0) {
+    COOKILLM_ASSIGN_OR_RETURN(
+        inputs.ngram, allocate(backend, arena, DType::kF32, Dims({n, config.ngram.width()})));
+  }
+  return inputs;
+}
+
+Status upload_step(Backend& backend, const HostStep& host, const StepInputs& inputs) {
+  const std::size_t n = host.tokens.size();
+  if (inputs.tokens.rank() != 1 || static_cast<std::size_t>(inputs.tokens.shape()[0]) < n ||
+      (!host.ngram.empty() && static_cast<std::size_t>(inputs.ngram.numel()) < host.ngram.size())) {
+    return invalid("the step inputs hold fewer rows than the step");
+  }
+  const std::size_t bytes = n * sizeof(std::int32_t);
+  COOKILLM_RETURN_IF_ERROR(backend.copy_to_device(inputs.tokens.data(), host.tokens.data(), bytes));
+  COOKILLM_RETURN_IF_ERROR(backend.copy_to_device(inputs.slots.data(), host.slots.data(), bytes));
+  COOKILLM_RETURN_IF_ERROR(
+      backend.copy_to_device(inputs.positions.data(), host.positions.data(), bytes));
+  if (!host.ngram.empty()) {
+    COOKILLM_RETURN_IF_ERROR(backend.copy_to_device(inputs.ngram.data(), host.ngram.data(),
+                                                    host.ngram.size() * sizeof(float)));
+  }
+  return Status::ok();
+}
+
+Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& logits,
+                    const StepInputs& inputs, const Model& model, const Cache& cache) {
+  const Config& config = model.config;
+  const std::int64_t n = logits.rank() == 2 ? logits.shape()[0] : 0;
+  if (logits.dtype() != DType::kF32 || logits.shape() != Dims({n, model.vocab()}) || n == 0 ||
+      inputs.tokens.shape() != Dims({n}) || inputs.slots.shape() != Dims({n}) ||
+      inputs.positions.shape() != Dims({n}) ||
+      (model.ngram && inputs.ngram.shape() != Dims({n, config.ngram.width()}))) {
+    return invalid("logits must be F32 [n, " + std::to_string(model.vocab()) +
+                   "] for the n rows of the step inputs");
+  }
   const DeviceArena::Mark before = scratch.mark();
-  // Host memory the copies read stays alive until the backend is done with it, below.
-  std::vector<float> ngram_input;
   const Status status = [&]() -> Status {
     Step step;
     step.n = n;
-    TensorView ids;
-    COOKILLM_ASSIGN_OR_RETURN(ids, upload_i32(backend, scratch, tokens));
-    COOKILLM_ASSIGN_OR_RETURN(step.slots, upload_i32(backend, scratch, slots));
-    COOKILLM_ASSIGN_OR_RETURN(step.positions, upload_i32(backend, scratch, positions));
+    step.slots = inputs.slots;
+    step.positions = inputs.positions;
 
     const Dims hidden({n, config.hidden});
     TensorView x;
     COOKILLM_ASSIGN_OR_RETURN(x, allocate(backend, scratch, DType::kF32, hidden));
-    COOKILLM_RETURN_IF_ERROR(embed_bf16_f32(backend, x, ids, model.embed));
+    COOKILLM_RETURN_IF_ERROR(embed_bf16_f32(backend, x, inputs.tokens, model.embed));
     TensorView streams;
     COOKILLM_ASSIGN_OR_RETURN(
         streams, allocate(backend, scratch, DType::kF32, Dims({n, config.hc, config.hidden})));
@@ -250,19 +281,8 @@ Status decode(Backend& backend, DeviceArena& scratch, const TensorView& logits,
 
     for (int il = 0; il < config.layers; ++il) {
       const Layer& layer = model.layers[static_cast<std::size_t>(il)];
-      if (il == config.ngram.layer) {
-        for (const StepRow& row : rows) {
-          const std::vector<std::int32_t> table_rows =
-              ngram_rows(row.token, row.history, config.ngram);
-          const std::vector<float> e = ngram_embedding(table_rows, *model.ngram, config.ngram);
-          ngram_input.insert(ngram_input.end(), e.begin(), e.end());
-        }
-        TensorView embedding;
-        COOKILLM_ASSIGN_OR_RETURN(
-            embedding, allocate(backend, scratch, DType::kF32, Dims({n, config.ngram.width()})));
-        COOKILLM_RETURN_IF_ERROR(backend.copy_to_device(embedding.data(), ngram_input.data(),
-                                                        ngram_input.size() * sizeof(float)));
-        COOKILLM_RETURN_IF_ERROR(ngram_decode(backend, scratch, streams, embedding, *model.ngram,
+      if (model.ngram && il == config.ngram.layer) {
+        COOKILLM_RETURN_IF_ERROR(ngram_decode(backend, scratch, streams, inputs.ngram, *model.ngram,
                                               *cache.ngram, step, config));
       }
 
@@ -291,11 +311,29 @@ Status decode(Backend& backend, DeviceArena& scratch, const TensorView& logits,
 
     COOKILLM_RETURN_IF_ERROR(
         mix(backend, scratch, x, TensorView(), streams, model.head_mixer, config));
-    TensorView out;
-    COOKILLM_ASSIGN_OR_RETURN(
-        out, TensorView::contiguous(logits.data(), DType::kF32, logits.shape(), device));
-    return linear(backend, scratch, out, x, model.output);
+    return linear(backend, scratch, logits, x, model.output);
   }();
+  // Work on the backend runs in order: the next user of this memory runs after this step.
+  COOKILLM_RETURN_IF_ERROR(scratch.release_to(before));
+  return status;
+}
+
+Status decode(Backend& backend, DeviceArena& scratch, const TensorView& logits,
+              std::span<const StepRow> rows, const Model& model, const Cache& cache) {
+  if (rows.empty()) {
+    return Status::ok();
+  }
+  HostStep host;
+  COOKILLM_ASSIGN_OR_RETURN(host, prepare_step(rows, model, cache));
+  const DeviceArena::Mark before = scratch.mark();
+  const Status status = [&]() -> Status {
+    StepInputs inputs;
+    COOKILLM_ASSIGN_OR_RETURN(inputs, allocate_step_inputs(backend, scratch, model.config,
+                                                           static_cast<std::int64_t>(rows.size())));
+    COOKILLM_RETURN_IF_ERROR(upload_step(backend, host, inputs));
+    return enqueue_step(backend, scratch, logits, inputs, model, cache);
+  }();
+  // `host` is read by the copies until the backend is done.
   const Status synced = backend.synchronize();
   COOKILLM_RETURN_IF_ERROR(scratch.release_to(before));
   COOKILLM_RETURN_IF_ERROR(status);

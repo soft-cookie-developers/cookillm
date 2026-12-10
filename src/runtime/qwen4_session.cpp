@@ -17,11 +17,23 @@ std::size_t logits_bytes(const qwen4::Model& model, const Qwen4Limits& limits) {
   return (bytes + kAllocationAlignment - 1) / kAllocationAlignment * kAllocationAlignment;
 }
 
+// The step inputs and the logits, for max_seqs rows.
+std::size_t io_bytes(const qwen4::Model& model, const Qwen4Limits& limits) {
+  return qwen4::step_input_bytes(model.config, limits.max_seqs) + logits_bytes(model, limits);
+}
+
+// The first n rows of a contiguous tensor.
+Result<TensorView> first_rows(const TensorView& view, std::int64_t n) {
+  Dims shape = view.shape();
+  shape[0] = n;
+  return TensorView::contiguous(view.data(), view.dtype(), shape, view.device());
+}
+
 } // namespace
 
 std::size_t Qwen4Session::memory_bytes(const qwen4::Model& model, const Qwen4Limits& limits) {
   return qwen4::cache_bytes(model.config, limits.max_seqs, limits.max_tokens) +
-         qwen4::scratch_bytes(model.config, limits.max_seqs) + logits_bytes(model, limits);
+         qwen4::scratch_bytes(model.config, limits.max_seqs) + io_bytes(model, limits);
 }
 
 Result<Qwen4Session> Qwen4Session::create(Backend& backend, const qwen4::Model& model,
@@ -35,13 +47,39 @@ Result<Qwen4Session> Qwen4Session::create(Backend& backend, const qwen4::Model& 
   qwen4::Cache cache;
   COOKILLM_ASSIGN_OR_RETURN(cache, qwen4::create_cache(backend, cache_arena.value(), model.config,
                                                        limits.max_seqs, limits.max_tokens));
+  Result<DeviceArena> io_arena = DeviceArena::create(backend.allocator(), io_bytes(model, limits));
+  COOKILLM_RETURN_IF_ERROR(io_arena.status());
+  qwen4::StepInputs inputs;
+  COOKILLM_ASSIGN_OR_RETURN(inputs, qwen4::allocate_step_inputs(backend, io_arena.value(),
+                                                                model.config, limits.max_seqs));
+  void* logits_data = nullptr;
+  COOKILLM_ASSIGN_OR_RETURN(logits_data, io_arena.value().allocate(logits_bytes(model, limits)));
+  TensorView logits;
+  COOKILLM_ASSIGN_OR_RETURN(logits, TensorView::contiguous(logits_data, DType::kF32,
+                                                           Dims({limits.max_seqs, model.vocab()}),
+                                                           backend.device()));
   Result<DeviceArena> scratch =
-      DeviceArena::create(backend.allocator(), qwen4::scratch_bytes(model.config, limits.max_seqs) +
-                                                   logits_bytes(model, limits));
+      DeviceArena::create(backend.allocator(), qwen4::scratch_bytes(model.config, limits.max_seqs));
   COOKILLM_RETURN_IF_ERROR(scratch.status());
   COOKILLM_RETURN_IF_ERROR(backend.synchronize());
   return Qwen4Session(backend, model, limits, std::move(cache_arena).value(),
-                      std::move(scratch).value(), std::move(cache));
+                      std::move(io_arena).value(), std::move(scratch).value(), std::move(cache),
+                      inputs, logits);
+}
+
+Result<qwen4::StepInputs> Qwen4Session::inputs_for(std::int64_t n) const {
+  qwen4::StepInputs rows;
+  COOKILLM_ASSIGN_OR_RETURN(rows.tokens, first_rows(inputs_.tokens, n));
+  COOKILLM_ASSIGN_OR_RETURN(rows.slots, first_rows(inputs_.slots, n));
+  COOKILLM_ASSIGN_OR_RETURN(rows.positions, first_rows(inputs_.positions, n));
+  if (inputs_.ngram.rank() != 0) {
+    COOKILLM_ASSIGN_OR_RETURN(rows.ngram, first_rows(inputs_.ngram, n));
+  }
+  return rows;
+}
+
+Result<TensorView> Qwen4Session::logits_for(std::int64_t n) const {
+  return first_rows(logits_, n);
 }
 
 Status Qwen4Session::check(int seq) const {
@@ -98,22 +136,33 @@ Result<std::vector<float>> Qwen4Session::step(std::span<const int> seqs,
   }
 
   const auto n = static_cast<std::int64_t>(rows.size());
-  const DeviceArena::Mark before = scratch_.mark();
+  qwen4::HostStep host;
+  COOKILLM_ASSIGN_OR_RETURN(host, qwen4::prepare_step(rows, *model_, cache_));
+  qwen4::StepInputs inputs;
+  COOKILLM_ASSIGN_OR_RETURN(inputs, inputs_for(n));
+  TensorView out;
+  COOKILLM_ASSIGN_OR_RETURN(out, logits_for(n));
+  const auto enqueue = [&]() -> Status {
+    return qwen4::enqueue_step(*backend_, scratch_, out, inputs, *model_, cache_);
+  };
   std::vector<float> logits(static_cast<std::size_t>(n * model_->vocab()));
   const Status status = [&]() -> Status {
-    void* data = nullptr;
-    COOKILLM_ASSIGN_OR_RETURN(data, scratch_.allocate(logits.size() * sizeof(float)));
-    TensorView out;
-    COOKILLM_ASSIGN_OR_RETURN(
-        out,
-        TensorView::contiguous(data, DType::kF32, Dims({n, model_->vocab()}), backend_->device()));
-    COOKILLM_RETURN_IF_ERROR(qwen4::decode(*backend_, scratch_, out, rows, *model_, cache_));
-    COOKILLM_RETURN_IF_ERROR(
-        backend_->copy_to_host(logits.data(), data, logits.size() * sizeof(float)));
-    return backend_->synchronize();
+    COOKILLM_RETURN_IF_ERROR(qwen4::upload_step(*backend_, host, inputs));
+    if (!backend_->can_record()) {
+      COOKILLM_RETURN_IF_ERROR(enqueue());
+    } else {
+      std::unique_ptr<Recording>& recording = recordings_[n];
+      if (recording == nullptr) {
+        COOKILLM_ASSIGN_OR_RETURN(recording, backend_->record(enqueue));
+      }
+      COOKILLM_RETURN_IF_ERROR(backend_->replay(*recording));
+    }
+    return backend_->copy_to_host(logits.data(), out.data(), logits.size() * sizeof(float));
   }();
-  COOKILLM_RETURN_IF_ERROR(scratch_.release_to(before));
+  // `host` is read by the uploads until the backend is done.
+  const Status synced = backend_->synchronize();
   COOKILLM_RETURN_IF_ERROR(status);
+  COOKILLM_RETURN_IF_ERROR(synced);
   for (std::size_t i = 0; i < seqs.size(); ++i) {
     sequences_[static_cast<std::size_t>(seqs[i])].tokens.push_back(ids[i]);
   }
