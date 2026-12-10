@@ -57,6 +57,32 @@ Status hc_expand(Backend& backend, const TensorView& res, const TensorView& x) {
   return unsupported(kName, backend);
 }
 
+Status hc_pair(Backend& backend, const TensorView& out, const TensorView& shared,
+               const TensorView& streams) {
+  constexpr const char* kName = "hc_pair";
+  COOKILLM_RETURN_IF_ERROR(check_tensor(backend, out, kName, "out", DType::kF32, 3));
+  COOKILLM_RETURN_IF_ERROR(check_tensor(backend, streams, kName, "streams", DType::kF32, 3));
+  COOKILLM_RETURN_IF_ERROR(check_tensor(backend, shared, kName, "shared", DType::kF32, 2));
+  const std::int64_t n = streams.shape()[0];
+  const std::int64_t dim = streams.shape()[2];
+  COOKILLM_RETURN_IF_ERROR(check_shape(shared, Dims({n, dim}), kName, "shared"));
+  COOKILLM_RETURN_IF_ERROR(check_shape(out, Dims({n, streams.shape()[1], 2 * dim}), kName, "out"));
+  switch (backend.device()) {
+  case Device::kHost:
+    host::hc_pair(out, shared, streams);
+    return Status::ok();
+  case Device::kCuda:
+#if COOKILLM_WITH_CUDA
+    return cuda::hc_pair(static_cast<CudaBackend&>(backend), out, shared, streams);
+#else
+    break;
+#endif
+  case Device::kMetal:
+    break;
+  }
+  return unsupported(kName, backend);
+}
+
 Status hc_low_rank(Backend& backend, const TensorView& lo, const TensorView& inject,
                    const TensorView& proj, int hc, const TensorView& lo_q8) {
   constexpr const char* kName = "hc_low_rank";

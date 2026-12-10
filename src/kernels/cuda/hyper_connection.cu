@@ -31,6 +31,15 @@ __global__ void hc_expand_kernel(float* res, const float* x, std::int64_t hc, st
   }
 }
 
+__global__ void hc_pair_kernel(float* out, const float* shared, const float* streams,
+                               std::int64_t hc, std::int64_t dim, std::int64_t count) {
+  COOKILLM_GRID_STRIDE(i, count) {
+    const std::int64_t row = i / (2 * dim); // t * hc + s
+    const std::int64_t c = i % (2 * dim);
+    out[i] = c < dim ? shared[row / hc * dim + c] : streams[row * dim + c - dim];
+  }
+}
+
 // Index i < n * low_rank writes lo[i], the others inject[i - n * low_rank]. Each warp of the
 // first range holds 32 consecutive values of lo, a q8_1 block when low_rank is a multiple of 32,
 // as it is when lo_q8 is given.
@@ -113,6 +122,19 @@ Status hc_expand(CudaBackend& backend, const TensorView& res, const TensorView& 
   hc_expand_kernel<<<blocks_for(count), kThreads, 0, backend.stream()>>>(
       static_cast<float*>(res.data()), static_cast<const float*>(x.data()), res.shape()[1],
       res.shape()[2], count);
+  COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
+  return Status::ok();
+}
+
+Status hc_pair(CudaBackend& backend, const TensorView& out, const TensorView& shared,
+               const TensorView& streams) {
+  const std::int64_t count = out.numel();
+  if (count == 0) {
+    return Status::ok();
+  }
+  hc_pair_kernel<<<blocks_for(count), kThreads, 0, backend.stream()>>>(
+      static_cast<float*>(out.data()), static_cast<const float*>(shared.data()),
+      static_cast<const float*>(streams.data()), streams.shape()[1], streams.shape()[2], count);
   COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
   return Status::ok();
 }

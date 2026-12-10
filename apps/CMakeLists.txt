@@ -4,6 +4,9 @@ if(COOKILLM_ENABLE_CUDA)
   target_link_libraries(cookillm-inspect PRIVATE cookillm_core_cuda)
 endif()
 
+add_executable(cookillm-text text/main.cpp)
+target_link_libraries(cookillm-text PRIVATE cookillm_text cookillm_json cookillm_warnings)
+
 # What the model-running apps share: choosing a backend, loading a model directory, reading ids.
 add_library(cookillm_app_common STATIC
   common/device.cpp
@@ -20,6 +23,16 @@ endif()
 add_executable(cookillm-generate generate/main.cpp generate/options.cpp)
 target_link_libraries(cookillm-generate PRIVATE cookillm_app_common cookillm_warnings)
 
+# An OpenAI-style chat server: /v1/chat/completions, streamed or not, over the batch scheduler.
+add_executable(cookillm-serve
+  serve/main.cpp
+  serve/options.cpp
+  serve/chat_request.cpp
+  serve/chat_service.cpp
+  serve/openai_api.cpp)
+target_link_libraries(cookillm-serve
+  PRIVATE cookillm_app_common cookillm_text cookillm_httplib cookillm_json cookillm_warnings)
+
 add_executable(cookillm-score score/main.cpp score/options.cpp)
 target_link_libraries(cookillm-score PRIVATE cookillm_app_common cookillm_warnings)
 
@@ -32,3 +45,7 @@ if(COOKILLM_ENABLE_CUDA)
   target_link_libraries(cookillm-bench-attention-prefill
     PRIVATE cookillm_kernels cookillm_core_cuda cookillm_warnings)
 endif()
+
+# How often the multi-token prediction block's draft is the token the trunk chooses (issue #62).
+add_executable(cookillm-mtp-probe mtp_probe/main.cpp)
+target_link_libraries(cookillm-mtp-probe PRIVATE cookillm_app_common cookillm_warnings)

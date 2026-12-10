@@ -8,6 +8,7 @@
 namespace cookillm::host {
 
 void hc_expand(const TensorView& res, const TensorView& x);
+void hc_pair(const TensorView& out, const TensorView& shared, const TensorView& streams);
 
 void hc_low_rank(const TensorView& lo, const TensorView& inject, const TensorView& proj, int hc);
 

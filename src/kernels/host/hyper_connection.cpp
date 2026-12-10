@@ -27,6 +27,24 @@ void hc_expand(const TensorView& res, const TensorView& x) {
   }
 }
 
+void hc_pair(const TensorView& out, const TensorView& shared, const TensorView& streams) {
+  const std::int64_t n = streams.shape()[0];
+  const std::int64_t hc = streams.shape()[1];
+  const std::int64_t dim = streams.shape()[2];
+  const auto* e = static_cast<const float*>(shared.data());
+  const auto* h = static_cast<const float*>(streams.data());
+  auto* dst = static_cast<float*>(out.data());
+  for (std::int64_t t = 0; t < n; ++t) {
+    for (std::int64_t s = 0; s < hc; ++s) {
+      float* row = dst + (t * hc + s) * 2 * dim;
+      for (std::int64_t i = 0; i < dim; ++i) {
+        row[i] = e[t * dim + i];
+        row[dim + i] = h[(t * hc + s) * dim + i];
+      }
+    }
+  }
+}
+
 void hc_low_rank(const TensorView& lo, const TensorView& inject, const TensorView& proj, int hc) {
   const std::int64_t n = proj.shape()[0];
   const std::int64_t width = proj.shape()[1];

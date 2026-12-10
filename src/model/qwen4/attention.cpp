@@ -9,7 +9,9 @@
 #include "kernels/qsa_indexer.hpp"
 #include "model/qwen4/state.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <span>
 #include <string>
 
 namespace cookillm::qwen4 {
@@ -31,6 +33,16 @@ std::size_t attention_prefill_scratch_bytes(const Backend& backend, const Config
       backend, n, qsa_selection_width(config.indexer_top_k, config.compress_ratio), capacity));
 }
 
+std::int64_t attention_linear_workspace_bytes(const Backend& backend, const Attention& layer,
+                                              std::int64_t n) {
+  std::int64_t most =
+      std::max(linear_workspace_bytes(backend, layer.q, n), linear_workspace_bytes(backend, layer.o, n));
+  for (const Matrix& stack : layer.kv_index) {
+    most = std::max(most, linear_workspace_bytes(backend, stack, n));
+  }
+  return most;
+}
+
 Result<Attention> load_attention(Backend& backend, DeviceArena& arena,
                                  const GgufCheckpoint& checkpoint, int layer,
                                  const Config& config) {
@@ -42,14 +54,36 @@ Result<Attention> load_attention(Backend& backend, DeviceArena& arena,
                                              2 * q_width, config.hidden));
   const std::int64_t index_width =
       static_cast<std::int64_t>(config.indexer_heads) * config.indexer_dim;
-  const StackedPart kv_index[] = {
+  const std::vector<StackedPart> kv_index = {
       {p + "attn_k.weight", kv_width},
       {p + "attn_v.weight", kv_width},
       {p + "indexer.k_proj.weight", config.indexer_dim},
       {p + "indexer.q_proj.weight", index_width},
   };
-  COOKILLM_ASSIGN_OR_RETURN(a.kv_index,
-                            load_stacked(backend, arena, checkpoint, kv_index, config.hidden));
+  // Each run of consecutive parts of one type becomes a stack.
+  std::size_t start = 0;
+  while (start < kv_index.size()) {
+    const GgufCheckpointTensor first = checkpoint.find(kv_index[start].name);
+    if (first.info == nullptr) {
+      return Status(StatusCode::kInvalidArgument,
+                    "qwen4 weights: " + kv_index[start].name + " is missing");
+    }
+    std::size_t end = start + 1;
+    while (end < kv_index.size()) {
+      const GgufCheckpointTensor next = checkpoint.find(kv_index[end].name);
+      if (next.info == nullptr || next.info->type != first.info->type) {
+        break;
+      }
+      ++end;
+    }
+    Matrix stack;
+    COOKILLM_ASSIGN_OR_RETURN(
+        stack, load_stacked(backend, arena, checkpoint,
+                            std::span<const StackedPart>(kv_index).subspan(start, end - start),
+                            config.hidden));
+    a.kv_index.push_back(std::move(stack));
+    start = end;
+  }
   COOKILLM_ASSIGN_OR_RETURN(a.o, load_matrix(backend, arena, checkpoint, p + "attn_output.weight",
                                              config.hidden, q_width));
   COOKILLM_ASSIGN_OR_RETURN(a.q_norm, load_f32(backend, arena, checkpoint, p + "attn_q_norm.weight",
@@ -157,31 +191,51 @@ Status attention_decode(Backend& backend, DeviceArena& scratch, const TensorView
     COOKILLM_ASSIGN_OR_RETURN(q_full,
                               allocate(backend, scratch, DType::kF32, Dims({n, layer.q.rows})));
     COOKILLM_RETURN_IF_ERROR(linear(backend, scratch, q_full, x, layer.q, q8));
-    // The key, value, indexer key and indexer query of each token, side by side in one row.
-    const std::int64_t width = layer.kv_index.rows;
-    TensorView projected;
-    COOKILLM_ASSIGN_OR_RETURN(projected, allocate(backend, scratch, DType::kF32, Dims({n, width})));
-    COOKILLM_RETURN_IF_ERROR(linear(backend, scratch, projected, x, layer.kv_index, q8));
-    auto* row = static_cast<float*>(projected.data());
+    // The key, value, indexer key and indexer query of each token, side by side in the rows of
+    // each stack's product.
+    struct Product {
+      float* rows = nullptr;
+      std::int64_t first = 0; // the column of all four products where this stack's starts
+      std::int64_t width = 0;
+    };
+    std::vector<Product> products;
+    std::int64_t first = 0;
+    for (const Matrix& stack : layer.kv_index) {
+      TensorView projected;
+      COOKILLM_ASSIGN_OR_RETURN(projected,
+                                allocate(backend, scratch, DType::kF32, Dims({n, stack.rows})));
+      COOKILLM_RETURN_IF_ERROR(linear(backend, scratch, projected, x, stack, q8));
+      products.push_back({static_cast<float*>(projected.data()), first, stack.rows});
+      first += stack.rows;
+    }
+    // Column `column` of all four products, as `shape` with the innermost strides `inner`: a view
+    // into the stack's product that holds it. A product never spans two stacks.
+    const auto view = [&](std::int64_t column, const Dims& shape,
+                          std::vector<std::int64_t> inner) -> Result<TensorView> {
+      for (const Product& product : products) {
+        if (column >= product.first && column < product.first + product.width) {
+          inner.insert(inner.begin(), product.width);
+          Dims strides;
+          COOKILLM_ASSIGN_OR_RETURN(strides, Dims::from(inner));
+          return TensorView::strided(product.rows + (column - product.first), DType::kF32, shape,
+                                     strides, device);
+        }
+      }
+      return Status(StatusCode::kInvalidArgument, "attention: a product lies outside the stacks");
+    };
     const std::int64_t kv_width = static_cast<std::int64_t>(config.kv_heads) * d;
     const Dims kv_heads({n, config.kv_heads, d});
-    const Dims kv_strides({width, d, 1});
     TensorView k_raw;
-    COOKILLM_ASSIGN_OR_RETURN(k_raw,
-                              TensorView::strided(row, DType::kF32, kv_heads, kv_strides, device));
+    COOKILLM_ASSIGN_OR_RETURN(k_raw, view(0, kv_heads, {d, 1}));
     TensorView v;
-    COOKILLM_ASSIGN_OR_RETURN(
-        v, TensorView::strided(row + kv_width, DType::kF32, kv_heads, kv_strides, device));
+    COOKILLM_ASSIGN_OR_RETURN(v, view(kv_width, kv_heads, {d, 1}));
     const std::int64_t ix_dim = config.indexer_dim;
     TensorView index_keys;
-    COOKILLM_ASSIGN_OR_RETURN(index_keys,
-                              TensorView::strided(row + 2 * kv_width, DType::kF32,
-                                                  Dims({n, ix_dim}), Dims({width, 1}), device));
+    COOKILLM_ASSIGN_OR_RETURN(index_keys, view(2 * kv_width, Dims({n, ix_dim}), {1}));
     TensorView index_query;
     COOKILLM_ASSIGN_OR_RETURN(index_query,
-                              TensorView::strided(row + 2 * kv_width + ix_dim, DType::kF32,
-                                                  Dims({n, config.indexer_heads, ix_dim}),
-                                                  Dims({width, ix_dim, 1}), device));
+                              view(2 * kv_width + ix_dim, Dims({n, config.indexer_heads, ix_dim}),
+                                   {ix_dim, 1}));
 
     // Each head's query values, then its gate values.
     const Dims heads({n, config.heads, d});

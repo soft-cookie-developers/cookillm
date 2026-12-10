@@ -14,7 +14,7 @@ source "$host_env"
 : "${COOKILLM_GGUF_PATH:?set in host.env}"
 : "${COOKILLM_LLAMA_CPP_DIR:?set in host.env}"
 new_tokens=256
-ubatch=512
+ubatch=${NEEDLE_UBATCH:-512} # llama.cpp's micro-batch; its compute buffer grows with it
 
 tools=$(mktemp -d)
 trap 'rm -rf "$tools"' EXIT
@@ -34,13 +34,22 @@ for ids in "$prompts"/*.ids; do
     out=$answers/$name.$engine
     [ -s "$out.txt" ] && continue
     start=$(date +%s)
+    # An engine that cannot run a case (out of memory at 1M, say) is a result of the grid, not a
+    # reason to stop it: its answer stays empty, score.py reports the case as failed, and the
+    # grid goes on. A rerun tries the case again.
+    status=0
     if [ $engine = cookillm ]; then
       "$build/apps/cookillm-generate" --kv q4_0 --context $((count + new_tokens)) \
         --max-new $new_tokens --prompt-file "$ids" "$COOKILLM_GGUF_PATH" \
-        > "$out.ids" 2> "$out.log"
+        > "$out.ids" 2> "$out.log" || status=$?
     else
       "$tools/generate_llamacpp" "$COOKILLM_GGUF_PATH" "$ids" $new_tokens $ubatch q4_0 \
-        > "$out.ids" 2> "$out.log"
+        > "$out.ids" 2> "$out.log" || status=$?
+    fi
+    if [ $status -ne 0 ]; then
+      : > "$out.txt"
+      echo "$(date -u +%T) $name $engine: failed with exit $status after $(( $(date +%s) - start )) s, see $out.log"
+      continue
     fi
     "$tools/detok_llamacpp" "$COOKILLM_GGUF_PATH" < "$out.ids" > "$out.txt" 2>/dev/null
     echo "$(date -u +%T) $name $engine: $(( $(date +%s) - start )) s"

@@ -21,6 +21,15 @@ Result<Sampler> Sampler::create(const SamplingParams& params) {
   if (!(params.top_p > 0.0f && params.top_p <= 1.0f)) {
     return invalid("top_p must be in (0, 1]");
   }
+  if (params.top_k < 0) {
+    return invalid("top_k must be zero or positive");
+  }
+  if (!(params.frequency_penalty >= -2.0f && params.frequency_penalty <= 2.0f)) {
+    return invalid("frequency_penalty must be in [-2, 2]");
+  }
+  if (!(params.presence_penalty >= -2.0f && params.presence_penalty <= 2.0f)) {
+    return invalid("presence_penalty must be in [-2, 2]");
+  }
   return Sampler(params);
 }
 
@@ -31,6 +40,22 @@ Result<std::int32_t> Sampler::sample(std::span<const float> logits) {
   if (std::any_of(logits.begin(), logits.end(), [](float v) { return std::isnan(v); })) {
     return invalid("the logits hold a NaN");
   }
+  if (!penalized()) {
+    return choose(logits);
+  }
+  penalized_.assign(logits.begin(), logits.end());
+  for (const auto& [token, count] : chosen_) {
+    float& logit = penalized_[static_cast<std::size_t>(token)];
+    logit -= params_.frequency_penalty * static_cast<float>(count);
+    logit -= params_.presence_penalty;
+  }
+  std::int32_t token = 0;
+  COOKILLM_ASSIGN_OR_RETURN(token, choose(penalized_));
+  ++chosen_[token];
+  return token;
+}
+
+Result<std::int32_t> Sampler::choose(std::span<const float> logits) {
   if (greedy()) {
     return static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) -
                                      logits.begin());
@@ -52,14 +77,27 @@ Result<std::int32_t> Sampler::sample(std::span<const float> logits) {
     return probs_[static_cast<std::size_t>(a)] < probs_[static_cast<std::size_t>(b)];
   });
 
-  // The first kept token in ascending order: everything before it has a cumulative probability of
-  // at most 1 - top_p.
+  // Top-k: the first kept token in ascending order is the k-th most probable, or an earlier one of
+  // the same probability.
   std::size_t first = 0;
+  const auto prob_at = [&](std::size_t i) { return probs_[static_cast<std::size_t>(order_[i])]; };
+  if (params_.top_k > 0 && static_cast<std::size_t>(params_.top_k) < order_.size()) {
+    first = order_.size() - static_cast<std::size_t>(params_.top_k);
+    while (first > 0 && prob_at(first - 1) == prob_at(first)) {
+      --first;
+    }
+    total = 0.0;
+    for (std::size_t i = first; i < order_.size(); ++i) {
+      total += prob_at(i);
+    }
+  }
+  // Top-p over what top-k kept: everything before the first kept token has a cumulative
+  // probability of at most 1 - top_p.
   if (params_.top_p < 1.0f) {
     const double cut = (1.0 - static_cast<double>(params_.top_p)) * total;
     double cumulative = 0.0;
     while (first + 1 < order_.size()) {
-      cumulative += probs_[static_cast<std::size_t>(order_[first])];
+      cumulative += prob_at(first);
       if (cumulative > cut) {
         break;
       }

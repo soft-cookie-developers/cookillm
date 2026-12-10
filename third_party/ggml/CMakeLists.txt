@@ -77,7 +77,8 @@ target_include_directories(cookillm_ggml_cuda SYSTEM PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/upstream/src/ggml-cuda
   ${CMAKE_CURRENT_SOURCE_DIR}/shim)
 # common.cuh calls cuBLAS and the driver API in its error helpers.
-target_link_libraries(cookillm_ggml_cuda PUBLIC CUDA::cudart CUDA::cublas CUDA::cuda_driver)
+target_link_libraries(cookillm_ggml_cuda PUBLIC CUDA::cudart CUDA::cublas CUDA::cuda_driver
+  cookillm_ggml_abort)
 set_target_properties(cookillm_ggml_cuda PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
 # Which K and V type pairs fattn.cu's vector-kernel table may reach, as llama.cpp's
 # GGML_CUDA_FA_QUANTS sets them. cookiLLM's cache is F16, so only that pair is on, and only its

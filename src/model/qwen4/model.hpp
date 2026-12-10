@@ -9,7 +9,7 @@
 //              x = mix(streams); streams[s] += block(x) * 2 * sigmoid(inject[s])
 //   logits  = output(mix(streams)) with the head mixer, which also serves as the final norm
 //
-// The multi-token prediction block the checkpoint carries is not loaded.
+// The multi-token prediction block the checkpoint carries is loaded apart (model/qwen4/mtp.hpp).
 
 #include "core/backend.hpp"
 #include "core/device_arena.hpp"
@@ -144,9 +144,12 @@ std::size_t scratch_bytes(const Backend& backend, const Model& model, std::int64
 // ones and as many output rows.
 // Intermediate memory comes from `scratch` and is given back before returning; at the same
 // starting mark it is the same memory every time.
+// `streams`, when given (F32 [n, hc * hidden]), holds the residual streams in place of scratch, so
+// after the step it holds every row's streams after the last layer, before the head mixer: the h
+// the multi-token prediction block reads (model/qwen4/mtp.hpp).
 Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& logits,
                     const StepInputs& inputs, std::span<const Run> long_runs, const Model& model,
-                    const Cache& cache);
+                    const Cache& cache, const TensorView& streams = TensorView());
 
 // prepare_step, upload_step and enqueue_step with inputs from `scratch`, then waits for the
 // backend. `scratch` needs scratch_bytes plus step_input_bytes for the rows, and `logits` holds a

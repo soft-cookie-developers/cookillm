@@ -1,5 +1,6 @@
 #include "io/mapped_file.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -8,6 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace cookillm {
 namespace {
@@ -103,6 +105,34 @@ Status MappedFile::advise_sequential(std::size_t offset, std::size_t length) con
   const std::size_t span = length + (offset - aligned);
   if (::madvise(start, span, MADV_SEQUENTIAL) != 0 || ::madvise(start, span, MADV_WILLNEED) != 0) {
     return errno_status("madvise failed on", path_);
+  }
+  return Status::ok();
+}
+
+Status MappedFile::will_need(std::span<const std::span<const std::byte>> ranges) const {
+  const auto page = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+  std::vector<std::size_t> pages;
+  for (const std::span<const std::byte> range : ranges) {
+    if (range.data() < data_ || range.size() > size_ ||
+        static_cast<std::size_t>(range.data() - data_) > size_ - range.size()) {
+      return Status(StatusCode::kOutOfRange, "will_need: a range outside " + path_);
+    }
+    if (range.empty()) {
+      continue;
+    }
+    const auto first = static_cast<std::size_t>(range.data() - data_);
+    for (std::size_t p = first / page; p <= (first + range.size() - 1) / page; ++p) {
+      pages.push_back(p);
+    }
+  }
+  std::sort(pages.begin(), pages.end());
+  pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+  for (const std::size_t p : pages) {
+    void* start = const_cast<std::byte*>(data_ + p * page);
+    const std::size_t length = std::min(page, size_ - p * page);
+    if (::madvise(start, length, MADV_WILLNEED) != 0) {
+      return errno_status("madvise(MADV_WILLNEED) failed on", path_);
+    }
   }
   return Status::ok();
 }

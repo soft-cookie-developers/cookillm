@@ -6,18 +6,20 @@
 //
 // The step's inputs and logits live in memory of their own, at the same addresses every step, and
 // the scratch starts empty, so the device work of a step depends only on its numbers of rows and of
-// output rows and its long runs (which shape the launches). Where the backend can record, a step is
-// recorded the first time that shape is seen, and replayed after that.
+// output rows and its long runs (which shape the launches). Where the backend can record, a shape
+// is recorded the second time it is seen and replayed after that, with at most max_recordings
+// kept (runtime/recording_cache.hpp).
 
 #include "core/backend.hpp"
 #include "core/device_arena.hpp"
 #include "core/status.hpp"
 #include "model/qwen4/model.hpp"
 #include "runtime/generation.hpp"
+#include "runtime/recording_cache.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -31,6 +33,7 @@ struct Qwen4Limits {
   int max_tokens = 2048;   // tokens per sequence, prompt included
   int max_step_tokens = 8; // tokens in one step, across its sequences; at least max_seqs
   qwen4::KvFormat kv = qwen4::KvFormat::kF16; // how the attention caches hold their values
+  int max_recordings = 64; // step shapes kept recorded (runtime/recording_cache.hpp)
 };
 
 class Qwen4Session {
@@ -99,7 +102,9 @@ private:
                qwen4::Cache cache, qwen4::StepInputs inputs, TensorView logits)
       : backend_(&backend), model_(&model), limits_(limits), cache_arena_(std::move(cache_arena)),
         io_arena_(std::move(io_arena)), scratch_(std::move(scratch)), cache_(std::move(cache)),
-        inputs_(inputs), logits_(logits), sequences_(static_cast<std::size_t>(limits.max_seqs)) {}
+        inputs_(inputs), logits_(logits),
+        recordings_(static_cast<std::size_t>(std::max(limits.max_recordings, 0))),
+        sequences_(static_cast<std::size_t>(limits.max_seqs)) {}
 
   // The inputs of n rows with k output rows, and the logits of k rows.
   Result<qwen4::StepInputs> inputs_for(std::int64_t n, std::int64_t k) const;
@@ -123,8 +128,7 @@ private:
   qwen4::StepInputs inputs_; // max_step_tokens rows
   TensorView logits_;        // F32 [max_step_tokens, vocab]
   // By the shape of the step's launches: its rows, its output rows and its long runs.
-  std::map<std::pair<std::pair<std::int64_t, std::int64_t>, std::vector<qwen4::Run>>,
-           std::unique_ptr<Recording>>
+  RecordingCache<std::pair<std::pair<std::int64_t, std::int64_t>, std::vector<qwen4::Run>>>
       recordings_;
   std::vector<Sequence> sequences_;
   std::optional<Pending> pending_;
