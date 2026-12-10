@@ -1,37 +1,233 @@
 # cookiLLM
 
-An inference engine in C++20 and CUDA for Qwen3.8-27B (4-bit AutoRound weights) on one RTX 3090.
+cookiLLM is an inference engine in C++20 and CUDA for one model on one GPU: Qwen4-35B-A3B in GGUF
+IQ3_XXS on an RTX 3090, with contexts up to 1M tokens. It reads the same GGUF file as llama.cpp, and
+its outputs stay within the spread between llama.cpp's own CPU and GPU builds.
+
+## Supported model and hardware
+
+| | |
+|---|---|
+| Model | Qwen4-35B-A3B, GGUF IQ3_XXS (two files: 15.5 GB of weights and a 41 GB n-gram table) |
+| GPU | NVIDIA RTX 3090, 24 GB (sm_86) |
+| Toolchain | CUDA 13.5, GCC 16, CMake 3.28 or newer, Ninja |
+| OS | Linux |
+
+Other GPUs, quantizations and models are not supported. A Metal backend is on the roadmap (#3).
+
+## Features
+
+- **Sparse attention over a 4-bit cache.** Qwen4's indexer scores the past in blocks and each
+  query reads only the positions of the blocks it selects, plus the newest ones. Attention reads
+  those cells straight out of the q4_0 cache.
+- **Block selection across the whole GPU.** The top-2048 block pick runs on many SMs at once and
+  matches the reference pick bit for bit, ties included. Decode runs at 106 tok/s with a full 1M-token cache.
+- **q4_0 key, value and indexer cache with rotation.** Keys and values are turned by a
+  Walsh-Hadamard transform before rounding, as llama.cpp does. A 1M-token context fits on the
+  24 GB card, with a 23.3 GB peak.
+- **Fused decode kernels and CUDA graphs.** Each decode step is recorded once and replayed at any
+  position. The quantized matrix-vector kernels are llama.cpp's, bit-exact, with packed variants
+  for short rows.
+- **Batched prompt path.** Prompts go through in steps of up to 2048 tokens, with the step size
+  chosen from free memory. Several sequences share a step.
+- **n-gram table on NVMe.** The 41 GB n-gram embedding table stays memory-mapped on disk. Only the
+  rows a token needs are gathered and copied to the GPU, with prefetch ahead of the step. The
+  server reads the table into the page cache at startup, so decode does not wait on the disk.
+- **MTP speculative decoding.** The model's multi-token prediction block drafts one token ahead,
+  and the same step checks it. Greedy output is identical to plain decoding, and sampled output
+  keeps the exact distribution.
+- **OpenAI-compatible server.** `cookillm-serve` serves `/v1/chat/completions` (streamed or not),
+  `/v1/models` and `/health`, with several requests in flight at once, using llama.cpp's tokenizer
+  and chat template.
 
 ## Build
 
-Requirements: CMake 3.28 or newer, Ninja, CUDA 13.5 at `/opt/cuda`, GCC 16 at `/usr/bin/g++`.
-
 ```bash
-cmake --preset release
-cmake --build --preset release
-ctest --preset release
+cmake --preset gpu
+cmake --build --preset gpu
 ```
 
-Presets: `release`, `debug`, `asan` (AddressSanitizer and UndefinedBehaviorSanitizer on host code, built at -O1).
+The `gpu` preset is a Release build with CUDA and the GPU tests. `host` builds and tests the host
+code without CUDA. `release`, `debug` and `asan` (AddressSanitizer and UndefinedBehaviorSanitizer on
+host code) are also available. The presets expect `nvcc` at `/opt/cuda/bin/nvcc` and GCC at
+`/usr/bin/g++`.
 
-Tests that read the real checkpoint need its location. Copy `host.env.example` to `host.env`
-and set `COOKILLM_MODEL_DIR`. Without it those tests are skipped. The GGUF listing test also needs
-`COOKILLM_GGUF_PATH` (the first file of the checkpoint), `COOKILLM_GGUF_PY_DIR` (llama.cpp's
-`gguf-py`) and `COOKILLM_REF_PYTHON` (a Python with numpy).
-
-The GPU tests of the quantized matrix-vector kernels compare against llama.cpp's own CUDA kernels.
-Set `COOKILLM_LLAMA_CPP_DIR` to a CUDA build of llama.cpp and run `tools/ref/make_mmvq_refs.sh`,
-which uses the GPU.
-
-## Inspect a checkpoint
+### Tests
 
 ```bash
-build/release/apps/cookillm-inspect /path/to/model_dir
-build/release/apps/cookillm-inspect --tensors /path/to/model_dir
-build/release/apps/cookillm-inspect /path/to/model-00001-of-00002.gguf
+ctest --preset host
+ctest --preset gpu
 ```
 
-The first form prints the parsed model config and every tensor. `--tensors` prints only the
-tensor listing and per-dtype totals, in the same format as `tools/ref/list_tensors.py`. A `.gguf`
-path prints every tensor and metadata entry of every file of that checkpoint, in the same format as
-`tools/ref/list_gguf.py`.
+Tests that read the checkpoint or compare against llama.cpp need their paths. Copy
+`host.env.example` to `host.env` and fill it in; a test whose entry is missing is skipped. The
+kernel references come from `tools/ref` (for example `tools/ref/make_mmvq_refs.sh`), which needs a
+CUDA build of llama.cpp.
+
+## Run
+
+`cookillm-generate` takes token ids and prints the new ids; timings go to stderr. `cookillm-text`
+encodes and decodes text and renders the chat template, as JSON lines on stdin and stdout.
+
+```bash
+echo '{"encode": "The capital of France is", "add_special": false}' \
+  | build/gpu/apps/cookillm-text /path/to/Qwen4-35B-A3B-IQ3_XXS-00001-of-00002.gguf
+
+build/gpu/apps/cookillm-generate --kv q4_0 --max-new 256 \
+  --prompt-ids 760,6511,314,9338,369 /path/to/Qwen4-35B-A3B-IQ3_XXS-00001-of-00002.gguf
+```
+
+| `cookillm-generate` option | |
+|---|---|
+| `--prompt-ids <ids>` or `--prompt-file <path>` | the prompt, as comma or whitespace separated ids |
+| `--max-new <n>` | new tokens at most (default 32) |
+| `--temperature <t>`, `--top-p <p>`, `--seed <s>` | sampling (default greedy) |
+| `--kv f16\|q4_0` | the attention cache format (default f16) |
+| `--context <n>` | tokens the cache holds (default the prompt plus `--max-new`) |
+| `--step-tokens <n>` | prompt tokens per step (default the largest that fits) |
+| `--mtp` | draft a token ahead with the multi-token prediction block |
+| `--warm-ngram` | read the n-gram table into the page cache before the prompt |
+| `--ignore-eos` | keep going past the end-of-sequence tokens |
+
+```bash
+build/gpu/apps/cookillm-serve --port 8080 --slots 2 --context 131072 \
+  /path/to/Qwen4-35B-A3B-IQ3_XXS-00001-of-00002.gguf
+
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages": [{"role": "user", "content": "Hello"}], "max_tokens": 128}'
+```
+
+| `cookillm-serve` option | |
+|---|---|
+| `--host <address>`, `--port <n>` | where to listen (default 127.0.0.1:8080) |
+| `--alias <name>` | the model's name in the API (default the file name) |
+| `--slots <n>` | requests served at once (default 2) |
+| `--context <n>` | tokens each request holds, prompt included (default 131072) |
+| `--kv f16\|q4_0` | the attention cache format (default q4_0) |
+| `--step-tokens <n>` | tokens per step (default the largest that fits) |
+| `--mtp` | draft a token ahead with the multi-token prediction block (`--step-tokens` at least twice `--slots`) |
+| `--no-warm` | skip reading the n-gram table into the page cache at startup |
+
+`cookillm-perplexity` scores a token file in chunks and can write every position's log
+probability, for comparison with llama.cpp (`tools/ref/perplexity_llamacpp.sh`).
+
+## Numbers
+
+### Measured on this machine
+
+RTX 3090 24 GB, Ryzen 7 5800X, PCIe 4.0 NVMe, Arch Linux, CUDA 13.5. All three engines load the
+same GGUF file and read the same prompt token ids. Greedy decoding, 256 new tokens, end-of-sequence
+ignored.
+
+- cookiLLM: main at 5041480. The long fills ran on 17187c5, the commit before MTP, which did not
+  change the code they use.
+- llama.cpp: commit 7c02357. `llama-server` with `-ngl 99 -fa on`; `llama-bench` for the long
+  fills and the decode after them.
+- ollama: 0.40.21, which runs the model through its bundled llama-server.
+
+**Decode, f16 cache (tok/s)**
+
+| Prompt | cookiLLM | llama.cpp | ollama |
+|---|---|---|---|
+| 5 tokens | 163.5 | 129.1 | 127.4 |
+| 500 tokens | 160.8 | 131.3 | 125.5 |
+| 4K tokens | 151.5 | 129.8 | 121.8 |
+
+Median of three runs.
+
+**Decode after filling the cache, q4_0 cache (tok/s)**
+
+| Context filled | cookiLLM | llama.cpp |
+|---|---|---|
+| 262K | 132.0 | 38.9 |
+| 524K | 122.9 | 22.6 |
+| 1M | 106.4 | 12.3 |
+
+128 new tokens after the fill. llama.cpp runs 1M with a 128-token batch, the largest that fits. The
+cookiLLM peak is 23.8 GB at 262K, 22.4 GB at 524K and 23.3 GB at 1M.
+
+**Prompt intake**
+
+Two prompts sent at once, two slots, time until both finish; f16 cache.
+
+| Prompt, each | cookiLLM | llama.cpp | ollama |
+|---|---|---|---|
+| 4K tokens | 1.61 s | 1.66 s | 2.34 s |
+| 16K tokens | 6.58 s | 6.56 s | 8.15 s |
+| 64K tokens | 32.0 s | 28.5 s | 33.7 s |
+
+llama.cpp runs with `-np 2 -b 2048 -ub 2048`, ollama with a batch of 1024 (its best of the
+settings tried). cookiLLM's prompts carry 22 tokens of chat template more than the others'.
+
+One prompt filling a q4_0 cache, time to the first new token.
+
+| Prompt | cookiLLM | llama.cpp |
+|---|---|---|
+| 262K | 66.5 s (3,940 tok/s) | 68.2 s (3,842 tok/s) |
+| 524K | 173.5 s (3,023 tok/s) | 167.0 s (3,139 tok/s) |
+| 1M | 648.5 s (1,617 tok/s) | 990.3 s (1,059 tok/s) |
+
+**MTP.** `cookillm-generate --kv q4_0`, greedy, 512 new tokens. The output is identical to plain
+decoding in both runs.
+
+| Prompt | Plain | `--mtp` | Drafts accepted |
+|---|---|---|---|
+| 491 tokens | 154.5 tok/s | 178.3 tok/s | 81.6% |
+| 4K tokens | 145.3 tok/s | 165.0 tok/s | 76.6% |
+
+### Published by others
+
+These are other people's numbers on other files and settings: different quantizations, cache
+formats, GPUs and prompts. They are not comparable to the table above line for line.
+
+| Engine | Hardware | Model file and settings | Published | Source |
+|---|---|---|---|---|
+| ExLlamaV3 1.7.0 (TabbyAPI) | RTX 3090 | EXL3 2.46 bpw, Q8 cache | about 143 tok/s on a short prompt; decode 121.6 / 124.6 / 122.4 tok/s after 261K / 300K / 500K-token prompts; prefill 5,513 tok/s at 261K and 5,067 tok/s at 500K; 20.0 GB VRAM at 512K | [metal3d.org](https://www.metal3d.org/en/blog/2026/qwen4-35b-a3b-512k-context-on-rtx-3090/) |
+| vLLM nightly 0.35.0rc1 | RTX 3090, PCIe 3.0 | INT4 W4A16, fp8 cache, experts offloaded to CPU, MTP 1 | decode 157 / 136 / 82 / 61 tok/s with 16K / 48K / 128K / 256K context limits; prefill 4.8K to 1.8K tok/s | [chuck9/Qwen4-35B-A3B-W4A16-1x3090](https://huggingface.co/chuck9/Qwen4-35B-A3B-W4A16-1x3090) |
+| llama.cpp b12977 | RTX 3090 | Unsloth UD-Q4_K_M, all layers on the GPU | decode 126.6 tok/s at depth 0, 122.0 at 4K; prefill 4,614 tok/s (pp512) | [InsiderLLM](https://insiderllm.com/guides/qwen-4-35b-a3b-rtx-3090-3060/) |
+| llama.cpp b12977 | RTX 3060 12 GB, 32 GB RAM | Unsloth UD-Q4_K_M, 24 layers of experts in RAM | decode 33.7 tok/s at depth 0, 33.3 at 4K | [InsiderLLM](https://insiderllm.com/guides/qwen-4-35b-a3b-rtx-3090-3060/) |
+| Atomic Chat | RTX 4070 Laptop 8 GB, 16 GB RAM | IQ2_XS, frequently used experts kept on the GPU | 62.8 tok/s | [Atomic Chat README](https://github.com/AtomicBot-ai/Atomic-Chat/blob/main/README.md), [model card](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-GGUF) |
+
+## Accuracy
+
+Speed changes never move an accuracy bar. Every change passes a fixed gate before it lands:
+
+1. **Unit and kernel tests.** Kernels are checked against a CPU reference or against llama.cpp's
+   own CUDA kernels, most of them bit for bit.
+2. **Goldens.** 56 prompts are scored position by position against llama.cpp on the GPU. The p50,
+   p90 and p99 of the log probability gap must each stay within the spread between llama.cpp's own
+   CPU and GPU builds on the same prompts. On main they are 0.226, 0.779 and 1.702, against a
+   spread of 0.234, 0.786 and 1.731.
+3. **Perplexity against llama.cpp** on a long text (vLLM's Apache-2.0 source), q4_0 cache:
+
+   | Context | cookiLLM | llama.cpp | Same top token |
+   |---|---|---|---|
+   | 16K | 1.5372 | 1.5357 (GPU), 1.5368 (CPU) | 98.4% |
+   | 262K | 1.7074 | 1.7061 | 97.8% |
+   | 524K | 1.7414 | 1.7416 | 97.6% |
+
+   Top-token agreement is with llama.cpp's GPU build. At 16K cookiLLM agrees with it more often
+   than llama.cpp's CPU build does (98.2%). The 262K and 524K gaps are inside the standard error.
+   The 524K run is from an earlier build of the same cache path; the others are from main. The 16K
+   check also runs at every prompt step from 8 to 2048 tokens, for changes to the prompt path.
+4. **Needle retrieval.** Seven passkeys per prompt at depths from 1% to 99%, three prompts at each
+   of 262K, 524K and 1M tokens: 21 of 21 found at every length, the same as llama.cpp on the same
+   q4_0 cache.
+
+MTP changes no output: with greedy decoding the tokens are identical to plain decoding, and
+sampled decoding keeps the exact distribution.
+
+## Roadmap
+
+- **Milestone 2 (in progress):** faster 2- to 4-token kernels for the MTP check step; prefill
+  speed at 64K and 524K, where llama.cpp is ahead; prompt attention on the f16 cache (#52); the full benchmark suite
+  against llama-server before production use (#54).
+- **Milestone 3:** a prompt cache in host RAM, so the server resumes repeated prompts from saved
+  checkpoints (#64).
+- **Smaller GPUs:** keep the most used experts on the GPU and stream the rest, targeting an 8 GB
+  VRAM budget (#61).
+- **Metal:** a backend for Apple silicon (#3).
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for the third-party components.
