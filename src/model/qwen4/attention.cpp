@@ -112,8 +112,13 @@ Status attention_decode(Backend& backend, DeviceArena& scratch, const TensorView
     TensorView attended;
     COOKILLM_ASSIGN_OR_RETURN(attended, allocate(backend, scratch, DType::kF32, heads));
     const float scale = 1.0f / std::sqrt(static_cast<float>(d));
+    TensorView workspace;
+    COOKILLM_ASSIGN_OR_RETURN(
+        workspace,
+        allocate(backend, scratch, DType::kU8,
+                 Dims({attention_decode_workspace_bytes(n, config.heads, d)})));
     COOKILLM_RETURN_IF_ERROR(attention_decode_f16kv(backend, attended, q, cache.k, cache.v,
-                                                    step.slots, step.positions, scale));
+                                                    step.slots, step.positions, scale, workspace));
     COOKILLM_RETURN_IF_ERROR(sigmoid_mul_f32(backend, attended, attended, gate));
     TensorView flat;
     COOKILLM_ASSIGN_OR_RETURN(flat, TensorView::contiguous(attended.data(), DType::kF32,

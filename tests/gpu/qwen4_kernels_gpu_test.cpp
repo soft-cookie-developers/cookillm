@@ -71,6 +71,11 @@ protected:
     return make(DType::kF32, shape, std::vector<float>(static_cast<std::size_t>(shape.product())));
   }
 
+  Buffer bytes(std::int64_t count) {
+    return make(DType::kU8, Dims({count}),
+                std::vector<std::uint8_t>(static_cast<std::size_t>(count)));
+  }
+
   Buffer ints(std::vector<std::int32_t> values) {
     const auto n = static_cast<std::int64_t>(values.size());
     return make(DType::kI32, Dims({n}), values);
@@ -360,12 +365,55 @@ TEST_F(Qwen4KernelsGpu, AttentionOverTwoSlotsOfDifferentLengths) {
     expect_equal<std::uint16_t>(v_cache);
     Buffer q = random({2, heads, d}, 300 + step, 2.0f);
     Buffer out = zeros({2, heads, d});
+    Buffer workspace = bytes(attention_decode_workspace_bytes(2, heads, d));
     ASSERT_TRUE(attention_decode_f16kv(cpu_, host(out), host(q), host(k_cache), host(v_cache),
-                                       host(slots), host(positions), 1.0f / 16.0f)
+                                       host(slots), host(positions), 1.0f / 16.0f,
+                                       host(workspace))
                     .is_ok());
     ASSERT_TRUE(attention_decode_f16kv(gpu_, device(out), device(q), device(k_cache),
                                        device(v_cache), device(slots), device(positions),
-                                       1.0f / 16.0f)
+                                       1.0f / 16.0f, device(workspace))
+                    .is_ok());
+    expect_close(out, 64.0f);
+  }
+}
+
+// Contexts longer than the split count, so that every CUDA block of a row takes several
+// positions and each warp of a block more than one, and contexts that leave the last ranges empty.
+TEST_F(Qwen4KernelsGpu, AttentionOverLongContexts) {
+  const std::int64_t capacity = 1100, heads = 16, kv_heads = 2, d = 256;
+  const Dims cache_shape({1, capacity, kv_heads, d});
+  const std::vector<std::uint16_t> empty(static_cast<std::size_t>(cache_shape.product()), 0);
+  Buffer k_cache = make(DType::kF16, cache_shape, empty);
+  Buffer v_cache = make(DType::kF16, cache_shape, empty);
+  std::vector<std::int32_t> all_positions(static_cast<std::size_t>(capacity));
+  for (std::int32_t p = 0; p < capacity; ++p) {
+    all_positions[static_cast<std::size_t>(p)] = p;
+  }
+  Buffer write_slots = ints(std::vector<std::int32_t>(static_cast<std::size_t>(capacity), 0));
+  Buffer write_positions = ints(all_positions);
+  Buffer k = random({capacity, kv_heads, d}, 400, 2.0f);
+  Buffer v = random({capacity, kv_heads, d}, 401);
+  ASSERT_TRUE(write_kv_f16(cpu_, host(k_cache), host(v_cache), host(k), host(v),
+                           host(write_slots), host(write_positions))
+                  .is_ok());
+  ASSERT_TRUE(write_kv_f16(gpu_, device(k_cache), device(v_cache), device(k), device(v),
+                           device(write_slots), device(write_positions))
+                  .is_ok());
+  for (std::int32_t position : {33, 290, 1099}) {
+    SCOPED_TRACE("position " + std::to_string(position));
+    Buffer slots = ints({0});
+    Buffer positions = ints({position});
+    Buffer q = random({1, heads, d}, 500 + position, 2.0f);
+    Buffer out = zeros({1, heads, d});
+    Buffer workspace = bytes(attention_decode_workspace_bytes(1, heads, d));
+    ASSERT_TRUE(attention_decode_f16kv(cpu_, host(out), host(q), host(k_cache), host(v_cache),
+                                       host(slots), host(positions), 1.0f / 16.0f,
+                                       host(workspace))
+                    .is_ok());
+    ASSERT_TRUE(attention_decode_f16kv(gpu_, device(out), device(q), device(k_cache),
+                                       device(v_cache), device(slots), device(positions),
+                                       1.0f / 16.0f, device(workspace))
                     .is_ok());
     expect_close(out, 64.0f);
   }
