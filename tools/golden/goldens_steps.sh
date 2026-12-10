@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The goldens at the prompt step sizes the engine runs (issue #72): compare.py with cookillm-score
-# taking steps of 8 (its default, which stays on the matrix-vector kernels), 256, 1024 and 2048
+# taking steps of 8 (its default, short of most of the prompt path), 256, 1024 and 2048
 # (what serve and generate take by default). Each step is judged as compare.py judges it: p50,
 # p90 and p99 of |delta logprob| within the spread of the second reference build, the max
 # reported. The engine's outputs are saved per step under <out dir>/s<step> and reused on a

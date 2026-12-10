@@ -11,8 +11,10 @@ spread of a second build of the reference (llama.cpp on the CPU against llama.cp
 a grid of 1/16 nat. The max is reported beside them and not judged: it is one position, and
 llama.cpp misses it against itself across builds.
 
-`cookillm-score` takes steps of 8 rows by default, and at 8 rows or fewer every product takes the
-matrix-vector kernel: the default step never reaches the prompt path (#72). So every engine change
+`cookillm-score` takes steps of 8 rows by default. That reaches the matrix kernels of the types
+whose matrix-vector kernel stops below 8 columns, but not the rest of the prompt path: prompt
+attention and the tiled indexer need 16 rows or more, and types such as IQ1_M stay on the
+matrix-vector kernel up to 8 (#72). So every engine change
 runs the goldens at steps of 8, 256, 1024 and 2048 (what serve and generate take by default), each
 judged by the same rule:
 
