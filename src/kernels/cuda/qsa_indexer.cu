@@ -168,6 +168,23 @@ struct F16Keys {
   __device__ float value(std::int64_t row, int i) const {
     return __half2float(data[(row * 2 + 1) * (kLanes * 4) + i]);
   }
+  // Values first to first + 15 (first a multiple of 16), each as value()
+  // gives it.
+  __device__ void values16(std::int64_t row, int first,
+                           float (&out)[16]) const {
+    const auto *src = reinterpret_cast<const uint4 *>(
+        data + (row * 2 + 1) * (kLanes * 4) + first);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const uint4 v = src[i];
+      const auto *h = reinterpret_cast<const __half2 *>(&v);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        out[8 * i + 2 * j] = __low2float(h[j]);
+        out[8 * i + 2 * j + 1] = __high2float(h[j]);
+      }
+    }
+  }
 };
 
 struct Q4Keys {
@@ -176,6 +193,24 @@ struct Q4Keys {
   __device__ float value(std::int64_t row, int i) const {
     return q4_0_value(
         data + (row * 2 + 1) * kKeyBytes + i / 32 * kQ4_0BlockBytes, i % 32);
+  }
+  // Values first to first + 15 (first a multiple of 16), each as value()
+  // gives it: one q4_0 block's scale and the 16 bytes holding their nibbles,
+  // read 2 bytes at a time (a block is 2-byte aligned).
+  __device__ void values16(std::int64_t row, int first,
+                           float (&out)[16]) const {
+    const auto *block = reinterpret_cast<const std::uint16_t *>(
+        data + (row * 2 + 1) * kKeyBytes + first / 32 * kQ4_0BlockBytes);
+    const float d = __half2float(__ushort_as_half(block[0]));
+    const int shift = 4 * ((first % 32) / 16);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const std::uint16_t pair = block[1 + j];
+      out[2 * j] =
+          __fmul_rn(static_cast<float>(((pair >> shift) & 0xF) - 8), d);
+      out[2 * j + 1] =
+          __fmul_rn(static_cast<float>(((pair >> (8 + shift)) & 0xF) - 8), d);
+    }
   }
 };
 
@@ -377,13 +412,70 @@ constexpr int kTileKeyStride = kTileKeys + 1;                // floats per value
 constexpr int kTileQueryStride = kTileHeads * kTileRows + 4; // floats per value
 static_assert(kTileChunk == kQ4_0BlockValues && kLanes * 4 % kTileChunk == 0);
 
-// Stages value first + i of the key at cache row `row` (zero for -1) as column
-// k of `keys`
-// ([kTileChunk][kTileKeyStride]), as the cache's value() gives it.
+// A thread's share of one stage of the tile, read from global memory into
+// registers so that the next stage's reads are in flight while this one is
+// multiplied: 16 values of one key (thread t takes key t / 2, values from
+// 16 * (t % 2) of the stage) and 16 query values.
+struct TileStage {
+  float key[16];
+  float query[16];
+};
+static_assert(kTileKeys * kTileChunk / 16 == kTileThreads &&
+              kTileRows * kTileHeads * kTileChunk / 16 == kTileThreads);
+
 template <typename Keys>
-__device__ inline void stage_tile_value(const Keys &cache, float *keys, int k,
-                                        int i, int first, std::int64_t row) {
-  keys[i * kTileKeyStride + k] = row < 0 ? 0.0f : cache.value(row, first + i);
+__device__ inline void
+load_tile_stage(TileStage &stage, const Keys &cache, const float *q,
+                std::int32_t slot, std::int64_t capacity, int ratio,
+                std::int64_t key_count, int first_key, std::int64_t first_row,
+                const std::int32_t *row_slot, const int *row_blocks, int first,
+                int tid) {
+  const int b = first_key + tid / 2;
+  if (b < key_count) {
+    cache.values16(static_cast<std::int64_t>(slot) * capacity +
+                       static_cast<std::int64_t>(b) * ratio + ratio - 1,
+                   first + 16 * (tid % 2), stage.key);
+  } else {
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      stage.key[i] = 0.0f;
+    }
+  }
+  // Value j is row r0 + kRowStep * j of head h, value v of the stage.
+  constexpr int kRowStep = kTileThreads / (kTileHeads * kTileChunk);
+  const int r0 = tid / (kTileHeads * kTileChunk);
+  const float *src = q +
+                     ((first_row + r0) * kTileHeads + tid / kTileChunk % kTileHeads) *
+                         (kLanes * 4) +
+                     first + tid % kTileChunk;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    const int r = r0 + kRowStep * j;
+    stage.query[j] = row_slot[r] == slot && row_blocks[r] > 0
+                         ? src[j * kRowStep * kTileHeads * (kLanes * 4)]
+                         : 0.0f;
+  }
+}
+
+// Writes a stage into shared memory: the keys as columns of `keys`
+// ([kTileChunk][kTileKeyStride]), the queries into `queries`
+// ([kTileChunk][kTileQueryStride], heads then rows).
+__device__ inline void store_tile_stage(const TileStage &stage, float *keys,
+                                        float *queries, int tid) {
+  const int k = tid / 2;
+  const int v0 = 16 * (tid % 2);
+#pragma unroll
+  for (int i = 0; i < 16; ++i) {
+    keys[(v0 + i) * kTileKeyStride + k] = stage.key[i];
+  }
+  constexpr int kRowStep = kTileThreads / (kTileHeads * kTileChunk);
+  float *dst = queries + tid % kTileChunk * kTileQueryStride +
+               tid / kTileChunk % kTileHeads * kTileRows +
+               tid / (kTileHeads * kTileChunk);
+#pragma unroll
+  for (int j = 0; j < 16; ++j) {
+    dst[kRowStep * j] = stage.query[j];
+  }
 }
 
 template <typename Keys>
@@ -437,30 +529,18 @@ __global__ void __launch_bounds__(kTileThreads)
       continue;
     }
     float qk[kTileRowsPerThread][kTileHeads][kTileKeysPerThread] = {};
+    TileStage stage;
+    load_tile_stage(stage, cache, q, slot, capacity, ratio, key_count,
+                    first_key, first_row, row_slot, row_blocks, 0, tid);
     for (int first = 0; first < kLanes * 4; first += kTileChunk) {
       __syncthreads(); // the chunk before is consumed
-      for (int i = tid; i < kTileKeys * kTileChunk; i += kTileThreads) {
-        const int k = i / kTileChunk;
-        const int b = first_key + k;
-        stage_tile_value(
-            cache, keys, k, i % kTileChunk, first,
-            b < key_count ? static_cast<std::int64_t>(slot) * capacity +
-                                static_cast<std::int64_t>(b) * ratio + ratio - 1
-                          : -1);
-      }
-      for (int i = tid; i < kTileRows * kTileHeads * kTileChunk;
-           i += kTileThreads) {
-        const int r = i / (kTileHeads * kTileChunk);
-        const int h = i / kTileChunk % kTileHeads;
-        const int v = i % kTileChunk;
-        float value = 0.0f;
-        if (row_slot[r] == slot && row_blocks[r] > 0) {
-          value =
-              q[((first_row + r) * kTileHeads + h) * (kLanes * 4) + first + v];
-        }
-        queries[v * kTileQueryStride + h * kTileRows + r] = value;
-      }
+      store_tile_stage(stage, keys, queries, tid);
       __syncthreads();
+      if (first + kTileChunk < kLanes * 4) {
+        load_tile_stage(stage, cache, q, slot, capacity, ratio, key_count,
+                        first_key, first_row, row_slot, row_blocks,
+                        first + kTileChunk, tid);
+      }
 #pragma unroll 4
       for (int v = 0; v < kTileChunk; ++v) {
         float k[kTileKeysPerThread];
