@@ -40,6 +40,9 @@ struct NormedStreams {
 Result<NormedStreams> allocate_normed(Backend& backend, DeviceArena& arena, std::int64_t n,
                                       const Config& config);
 
+// Bytes allocate_normed takes from an arena for n tokens.
+std::size_t normed_bytes(std::int64_t n, const Config& config);
+
 // The norm with which `mixer` starts, of the streams (F32 [n, hc, hidden]).
 Status norm_streams(Backend& backend, const NormedStreams& normed, const TensorView& streams,
                     const Mixer& mixer, const Config& config);
@@ -57,5 +60,9 @@ Status combine_and_norm(Backend& backend, const NormedStreams& normed, const Ten
 Status mix(Backend& backend, DeviceArena& scratch, const TensorView& mixed,
            const TensorView& mixed_q8, const TensorView& inject, const NormedStreams& normed,
            const Mixer& mixer, const Config& config);
+
+// The most scratch mix() holds at once for n tokens.
+std::size_t mix_scratch_bytes(const Backend& backend, const Mixer& mixer, std::int64_t n,
+                              const Config& config);
 
 } // namespace cookillm::qwen4

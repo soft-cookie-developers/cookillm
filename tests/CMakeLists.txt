@@ -151,9 +151,10 @@ if(COOKILLM_GPU_TESTS)
     gpu/gated_deltanet_gpu_test.cpp
     gpu/model_gpu_test.cpp
     gpu/qsa_indexer_gpu_test.cpp
-    gpu/qwen4_kernels_gpu_test.cpp)
+    gpu/qwen4_kernels_gpu_test.cpp
+    gpu/qwen4_scratch_gpu_test.cpp)
   target_link_libraries(cookillm_gpu_tests
-    PRIVATE cookillm_kernels cookillm_model cookillm_test_support GTest::gtest_main
+    PRIVATE cookillm_kernels cookillm_model cookillm_qwen4 cookillm_test_support GTest::gtest_main
             cookillm_warnings)
   # Discovered when ctest runs, not at build time, so building never starts the binary.
   gtest_discover_tests(cookillm_gpu_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS gpu)

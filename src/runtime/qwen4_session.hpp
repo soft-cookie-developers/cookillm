@@ -60,15 +60,17 @@ public:
   static Result<Qwen4Session> create(Backend& backend, const qwen4::Model& model,
                                      const Qwen4Limits& limits, const qwen4::Mtp* mtp = nullptr);
 
-  // Bytes of device memory create() takes for `limits`.
-  static std::size_t memory_bytes(const Backend& backend, const qwen4::Model& model,
-                                  const Qwen4Limits& limits);
+  // Bytes of device memory create() takes for `limits`, with `mtp` as create() takes it.
+  static Result<std::size_t> memory_bytes(const Backend& backend, const qwen4::Model& model,
+                                          const Qwen4Limits& limits,
+                                          const qwen4::Mtp* mtp = nullptr);
 
   // The largest step (runtime/step_tokens.hpp) for `limits`, whose max_step_tokens is ignored,
   // that keeps memory_bytes within `budget`. At most the window, at least max_seqs (twice that
   // with limits.mtp).
   static Result<int> fitting_step_tokens(const Backend& backend, const qwen4::Model& model,
-                                         Qwen4Limits limits, std::size_t budget);
+                                         Qwen4Limits limits, std::size_t budget,
+                                         const qwen4::Mtp* mtp = nullptr);
 
   // Starts an empty sequence in a cleared slot and returns its id.
   Result<int> add_sequence();

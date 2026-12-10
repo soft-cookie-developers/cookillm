@@ -245,71 +245,31 @@ Status clear_slot(Backend& backend, const Cache& cache, std::int64_t slot) {
   return Status::ok();
 }
 
-namespace {
-
-// The largest workspace any one product of a step of n rows takes.
-std::int64_t products_workspace_bytes(const Backend& backend, const Model& model, std::int64_t n) {
-  const std::int64_t slots = model.config.experts_used;
-  std::int64_t most = 0;
-  const auto mixer = [&](const Mixer& m) {
-    most = std::max({most, linear_workspace_bytes(backend, m.down, n),
-                     linear_workspace_bytes(backend, m.up, n)});
-  };
-  for (const Layer& layer : model.layers) {
-    mixer(layer.attn_mixer);
-    mixer(layer.ffn_mixer);
-    if (layer.recurrent) {
-      const DeltaNet& d = layer.deltanet;
-      most = std::max({most, linear_workspace_bytes(backend, d.qkvz, n),
-                       linear_workspace_bytes(backend, d.beta_alpha, n),
-                       linear_workspace_bytes(backend, d.out, n)});
-    } else {
-      const Attention& a = layer.attention;
-      most = std::max(most, attention_linear_workspace_bytes(backend, a, n));
-    }
-    const Moe& m = layer.moe;
-    most = std::max({most, linear_workspace_bytes(backend, m.router, n),
-                     expert_swiglu_linear_workspace_bytes(backend, m.gate, m.up, n, slots),
-                     expert_linear_workspace_bytes(backend, m.down, n, slots),
-                     linear_workspace_bytes(backend, m.shared_router, n),
-                     swiglu_linear_workspace_bytes(backend, m.shared_gate, m.shared_up, n),
-                     linear_workspace_bytes(backend, m.shared_down, n)});
-  }
-  if (model.ngram) {
-    most = std::max({most, linear_workspace_bytes(backend, model.ngram->key, n),
-                     linear_workspace_bytes(backend, model.ngram->value, n)});
-  }
-  mixer(model.head_mixer);
-  return std::max(most, linear_workspace_bytes(backend, model.output, n));
-}
-
-} // namespace
-
 std::size_t scratch_bytes(const Backend& backend, const Model& model, std::int64_t n,
                           std::int64_t capacity) {
   const Config& config = model.config;
-  // A bound on what the largest block holds at once: the mixer's normed streams and gate, or the
-  // experts' gate, up and down outputs with their q8_1 forms, each a few times the
-  // hyper-connection width per token, with an allocation's alignment for each of the few dozen
-  // tensors a block allocates. Attention adds its workspace of partial sums, and the streams normed
-  // for the next mixer, with their q8_1 form, are held across each block.
-  const auto hc_width = static_cast<std::size_t>(config.hc) * config.hidden;
-  const auto expert_width =
-      static_cast<std::size_t>(config.experts_used) * (2 * config.expert_ffn + config.hidden);
-  const std::size_t per_row =
-      4 * sizeof(float) *
-      (4 * hc_width + 2 * expert_width + static_cast<std::size_t>(config.conv_channels()) +
-       static_cast<std::size_t>(config.value_width()));
-  const auto attention_workspace =
-      static_cast<std::size_t>(attention_decode_workspace_bytes(1, config.heads, config.head_dim));
-  const std::size_t normed =
-      hc_width * sizeof(float) + hc_width / 32 * static_cast<std::size_t>(kQ8_1BlockBytes);
-  return static_cast<std::size_t>(n) *
-             (per_row + attention_workspace + normed + indexer_scratch_bytes(config, capacity)) +
-         static_cast<std::size_t>(products_workspace_bytes(backend, model, n)) +
-         std::max(deltanet_workspace_bytes(config, n),
-                  attention_prefill_scratch_bytes(backend, config, n, capacity)) +
-         64 * kAllocationAlignment;
+  const std::size_t hidden = aligned_f32_bytes(Dims({n, config.hidden}));
+  const std::size_t q8 = aligned_q8_bytes(n, config.hidden);
+  // Held for the whole step: x, the streams, the block's output, inject and the normed streams.
+  const std::size_t held = 2 * hidden + aligned_f32_bytes(Dims({n, config.hc, config.hidden})) +
+                           aligned_f32_bytes(Dims({n, config.hc})) + normed_bytes(n, config);
+  // Then, one at a time: the n-gram block, each layer's two halves (x's q8_1 form with the mixer,
+  // then with the block), and the head over at most n output rows.
+  std::size_t most = model.ngram ? ngram_scratch_bytes(backend, *model.ngram, n, config) : 0;
+  for (const Layer& layer : model.layers) {
+    const std::size_t block =
+        layer.recurrent ? deltanet_scratch_bytes(backend, layer.deltanet, n, config)
+                        : attention_scratch_bytes(backend, layer.attention, n, capacity, config);
+    most = std::max({most,
+                     q8 + std::max(mix_scratch_bytes(backend, layer.attn_mixer, n, config), block),
+                     q8 + std::max(mix_scratch_bytes(backend, layer.ffn_mixer, n, config),
+                                   moe_scratch_bytes(backend, layer.moe, n, config))});
+  }
+  const std::size_t head = aligned_f32_bytes(Dims({n, config.hc, config.hidden})) +
+                           normed_bytes(n, config) + hidden + (model.output.quantized() ? q8 : 0) +
+                           std::max(mix_scratch_bytes(backend, model.head_mixer, n, config),
+                                    linear_scratch_bytes(backend, model.output, n, true));
+  return held + std::max(most, head);
 }
 
 Result<HostStep> prepare_step(std::span<const StepRow> rows, const Model& model,

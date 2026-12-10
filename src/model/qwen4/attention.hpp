@@ -59,18 +59,10 @@ struct AttentionCache {
   TensorView index; // F16 [slots, capacity, 2, indexer_dim] or U8 [.., q4_0_bytes(indexer_dim)]
 };
 
-// Scratch bytes attention_decode() takes per row beyond the main attention's, for a cache of
-// `capacity` positions: the indexer's keys, query, scores and selection.
-std::size_t indexer_scratch_bytes(const Config& config, std::int64_t capacity);
-
-// Scratch bytes attention_decode() takes for a long run of up to `n` rows beyond the rest: the
-// workspace of attention_prefill_f16kv, or 0 when a step of `n` rows has no long run.
-std::size_t attention_prefill_scratch_bytes(const Backend& backend, const Config& config,
-                                            std::int64_t n, std::int64_t capacity);
-
-// The most workspace the products of `layer` take from scratch for n rows (linear.hpp).
-std::int64_t attention_linear_workspace_bytes(const Backend& backend, const Attention& layer,
-                                              std::int64_t n);
+// The most scratch attention_decode() holds at once for a step of n rows over a cache of
+// `capacity` positions, any of them in a long run.
+std::size_t attention_scratch_bytes(const Backend& backend, const Attention& layer, std::int64_t n,
+                                    std::int64_t capacity, const Config& config);
 
 Result<Attention> load_attention(Backend& backend, DeviceArena& arena,
                                  const GgufCheckpoint& checkpoint, int layer, const Config& config);

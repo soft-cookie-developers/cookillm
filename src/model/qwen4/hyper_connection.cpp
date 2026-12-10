@@ -2,6 +2,9 @@
 
 #include "kernels/f32_norm.hpp"
 #include "kernels/hyper_connection.hpp"
+#include "model/qwen4/state.hpp"
+
+#include <algorithm>
 
 namespace cookillm::qwen4 {
 
@@ -31,6 +34,11 @@ Result<NormedStreams> allocate_normed(Backend& backend, DeviceArena& arena, std:
       normed.xn_q8,
       allocate_q8(backend, arena, n, static_cast<std::int64_t>(config.hc) * config.hidden));
   return normed;
+}
+
+std::size_t normed_bytes(std::int64_t n, const Config& config) {
+  return aligned_f32_bytes(Dims({n, config.hc, config.hidden})) +
+         aligned_q8_bytes(n, static_cast<std::int64_t>(config.hc) * config.hidden);
 }
 
 namespace {
@@ -90,6 +98,18 @@ Status mix(Backend& backend, DeviceArena& scratch, const TensorView& mixed,
   }();
   COOKILLM_RETURN_IF_ERROR(scratch.release_to(before));
   return status;
+}
+
+std::size_t mix_scratch_bytes(const Backend& backend, const Mixer& mixer, std::int64_t n,
+                              const Config& config) {
+  // The down projection reads the normed streams' q8_1 form whenever it is quantized, and the up
+  // projection the q8_1 form hc_low_rank writes.
+  const std::size_t proj = aligned_f32_bytes(Dims({n, mixer.down.rows}));
+  const std::size_t lo = aligned_f32_bytes(Dims({n, config.hc_low_rank})) +
+                         (mixer.up.quantized() ? aligned_q8_bytes(n, config.hc_low_rank) : 0);
+  const std::size_t gate = aligned_f32_bytes(Dims({n, config.hc, config.hidden}));
+  return proj + std::max(linear_scratch_bytes(backend, mixer.down, n, true),
+                         lo + gate + linear_scratch_bytes(backend, mixer.up, n, true));
 }
 
 } // namespace cookillm::qwen4
