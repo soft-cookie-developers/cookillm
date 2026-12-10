@@ -35,3 +35,4 @@ done
   model.language_model.layers.3.self_attn 40 "$COOKILLM_REF_DIR/full_attention"
 "$COOKILLM_REF_PYTHON" -I "$here/gated_deltanet.py" "$COOKILLM_MODEL_DIR" \
   model.language_model.layers.0.linear_attn 256 "$COOKILLM_REF_DIR/gated_deltanet"
+"$COOKILLM_REF_PYTHON" -I "$here/lm_head.py" "$COOKILLM_MODEL_DIR" 8 "$COOKILLM_REF_DIR/lm_head"

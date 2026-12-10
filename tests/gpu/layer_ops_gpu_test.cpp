@@ -1,5 +1,6 @@
-// The step 4 kernels on the GPU against the same references as the host tests: the int8
-// embedding, the RMSNorms, rotary embeddings and the feed-forward half of layer 0. Built only with
+// The layer kernels on the GPU against the same references as the host tests: the int8
+// embedding, the RMSNorms, the int8 lm_head, rotary embeddings and the feed-forward half of
+// layer 0. Built only with
 // COOKILLM_GPU_TESTS and labelled "gpu"; needs host.env and references from
 // tools/ref/make_refs.sh.
 
@@ -10,6 +11,7 @@
 #include "io/model_config.hpp"
 #include "kernels/elementwise.hpp"
 #include "kernels/embedding.hpp"
+#include "kernels/int8_linear.hpp"
 #include "kernels/norm.hpp"
 #include "kernels/rope.hpp"
 #include "model/mlp.hpp"
@@ -116,9 +118,29 @@ TEST_F(LayerOpsGpu, EmbeddingMatchesCompressedTensorsExactly) {
   }
 }
 
+enum class NormKind { kPlain, kGated, kAddResidual };
+
+TEST_F(LayerOpsGpu, LmHeadMatchesTheReference) {
+  COOKILLM_REF_OR_SKIP(x_ref, "lm_head/lm_head.x.npy");
+  COOKILLM_REF_OR_SKIP(y_ref, "lm_head/lm_head.y.npy");
+  const Int8Linear head = make_int8_linear(backend_, upload("lm_head.weight_packed"),
+                                           upload("lm_head.weight_scale"), 128)
+                              .value();
+  // More rows than one pass of the kernel takes, so passes after the first are covered.
+  const std::int64_t rows = x_ref->shape[0];
+  const TensorView x =
+      to_device(testing::bf16_values(*x_ref), DType::kBF16, {rows, head.in_features});
+  const TensorView out = device_bf16({rows, head.out_features});
+  const Status status = int8_linear(backend_, out, x, head);
+  ASSERT_TRUE(status.is_ok()) << status.to_string();
+  const testing::CloseStats stats =
+      testing::compare_bf16_sum(to_host(out), y_ref->values, testing::kLinearAbsoluteOfRms);
+  EXPECT_EQ(stats.violations, 0u) << stats.to_string();
+}
+
 struct NormCase {
   const char* layer;
-  bool gated;
+  NormKind kind;
 };
 
 class NormGpu : public LayerOpsGpu, public ::testing::WithParamInterface<NormCase> {};
@@ -134,22 +156,43 @@ TEST_P(NormGpu, MatchesTheReference) {
   const TensorView out = device_bf16({rows, dim});
   const auto eps = static_cast<float>(config_.text.rms_norm_eps);
   Status status;
-  if (GetParam().gated) {
+  TensorView result = out;
+  switch (GetParam().kind) {
+  case NormKind::kPlain:
+    status = rms_norm(backend_, out, x, weight, eps);
+    break;
+  case NormKind::kGated: {
     COOKILLM_REF_OR_SKIP(gate_ref, "norms/" + layer + ".gate.npy");
     const TensorView gate = to_device(testing::bf16_values(*gate_ref), DType::kBF16, {rows, dim});
     status = rms_norm_gated(backend_, out, x, gate, weight, eps);
-  } else {
-    status = rms_norm(backend_, out, x, weight, eps);
+    break;
+  }
+  case NormKind::kAddResidual: {
+    COOKILLM_REF_OR_SKIP(residual_ref, "norms/" + layer + ".residual.npy");
+    COOKILLM_REF_OR_SKIP(residual_out_ref, "norms/" + layer + ".residual_out.npy");
+    const TensorView residual =
+        to_device(testing::bf16_values(*residual_ref), DType::kBF16, {rows, dim});
+    // In place, as the model runs it.
+    status = add_rms_norm(backend_, x, residual, x, weight, eps);
+    ASSERT_TRUE(status.is_ok()) << status.to_string();
+    // A float32 sum of two bf16 values, rounded once, has a single right answer.
+    EXPECT_EQ(to_host(residual), residual_out_ref->values);
+    result = x;
+    break;
+  }
   }
   ASSERT_TRUE(status.is_ok()) << status.to_string();
-  const testing::StepStats stats = testing::compare_bf16_steps(to_host(out), y_ref->values, 1.0);
+  const testing::StepStats stats = testing::compare_bf16_steps(to_host(result), y_ref->values, 1.0);
   EXPECT_EQ(stats.violations, 0u) << stats.to_string();
 }
 
 INSTANTIATE_TEST_SUITE_P(Layers, NormGpu,
-                         ::testing::Values(NormCase{"layers.0.input_layernorm", false},
-                                           NormCase{"layers.3.self_attn.q_norm", false},
-                                           NormCase{"layers.0.linear_attn.norm", true}),
+                         ::testing::Values(NormCase{"layers.0.input_layernorm", NormKind::kPlain},
+                                           NormCase{"layers.3.self_attn.q_norm", NormKind::kPlain},
+                                           NormCase{"layers.0.linear_attn.norm", NormKind::kGated},
+                                           NormCase{"layers.0.post_attention_layernorm",
+                                                    NormKind::kAddResidual},
+                                           NormCase{"norm", NormKind::kAddResidual}),
                          [](const ::testing::TestParamInfo<NormCase>& param_info) {
                            std::string name = param_info.param.layer;
                            for (char& c : name) {

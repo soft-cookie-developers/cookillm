@@ -1,0 +1,84 @@
+#include "runtime/sampler.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <string>
+
+namespace cookillm {
+namespace {
+
+Status invalid(const std::string& what) {
+  return Status(StatusCode::kInvalidArgument, "sampler: " + what);
+}
+
+} // namespace
+
+Result<Sampler> Sampler::create(const SamplingParams& params) {
+  if (!(params.temperature >= 0.0f)) {
+    return invalid("temperature must be zero or positive");
+  }
+  if (!(params.top_p > 0.0f && params.top_p <= 1.0f)) {
+    return invalid("top_p must be in (0, 1]");
+  }
+  return Sampler(params);
+}
+
+Result<std::int32_t> Sampler::sample(std::span<const float> logits) {
+  if (logits.empty()) {
+    return invalid("no logits");
+  }
+  if (std::any_of(logits.begin(), logits.end(), [](float v) { return std::isnan(v); })) {
+    return invalid("the logits hold a NaN");
+  }
+  if (greedy()) {
+    return static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) -
+                                     logits.begin());
+  }
+
+  // Probabilities of logits / temperature, in double so the cumulative sums below are exact
+  // enough that the cut does not depend on summation order.
+  const double temperature = params_.temperature;
+  const double top = *std::max_element(logits.begin(), logits.end()) / temperature;
+  probs_.resize(logits.size());
+  double total = 0.0;
+  for (std::size_t i = 0; i < logits.size(); ++i) {
+    probs_[i] = std::exp(logits[i] / temperature - top);
+    total += probs_[i];
+  }
+  order_.resize(logits.size());
+  std::iota(order_.begin(), order_.end(), 0);
+  std::sort(order_.begin(), order_.end(), [&](std::int32_t a, std::int32_t b) {
+    return probs_[static_cast<std::size_t>(a)] < probs_[static_cast<std::size_t>(b)];
+  });
+
+  // The first kept token in ascending order: everything before it has a cumulative probability of
+  // at most 1 - top_p.
+  std::size_t first = 0;
+  if (params_.top_p < 1.0f) {
+    const double cut = (1.0 - static_cast<double>(params_.top_p)) * total;
+    double cumulative = 0.0;
+    while (first + 1 < order_.size()) {
+      cumulative += probs_[static_cast<std::size_t>(order_[first])];
+      if (cumulative > cut) {
+        break;
+      }
+      ++first;
+    }
+  }
+  double kept = 0.0;
+  for (std::size_t i = first; i < order_.size(); ++i) {
+    kept += probs_[static_cast<std::size_t>(order_[i])];
+  }
+  // Walk from the most probable down, so that rounding in the draw lands on a kept token.
+  double draw = std::uniform_real_distribution<double>(0.0, kept)(generator_);
+  for (std::size_t i = order_.size(); i-- > first;) {
+    draw -= probs_[static_cast<std::size_t>(order_[i])];
+    if (draw < 0.0) {
+      return order_[i];
+    }
+  }
+  return order_[first];
+}
+
+} // namespace cookillm

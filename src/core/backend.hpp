@@ -49,6 +49,9 @@ public:
   // `dst` only after synchronize() returns.
   virtual Status copy_to_host(void* dst, const void* src, std::size_t bytes) = 0;
 
+  // Queues setting `bytes` of this backend's memory at `dst` to zero.
+  virtual Status fill_zero(void* dst, std::size_t bytes) = 0;
+
 protected:
   Backend() = default;
   Backend(Backend&&) = default;

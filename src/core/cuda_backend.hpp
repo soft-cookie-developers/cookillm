@@ -38,6 +38,7 @@ public:
   // Both copies are queued on stream() with cudaMemcpyAsync.
   Status copy_to_device(void* dst, const void* src, std::size_t bytes) override;
   Status copy_to_host(void* dst, const void* src, std::size_t bytes) override;
+  Status fill_zero(void* dst, std::size_t bytes) override;
 
   // The stream this backend's kernels are launched on.
   cudaStream_t stream() const { return stream_.get(); }

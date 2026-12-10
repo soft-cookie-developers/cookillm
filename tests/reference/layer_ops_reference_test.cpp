@@ -1,6 +1,7 @@
-// The step 4 kernels on the host against references from the model code (transformers,
-// compressed-tensors, and vLLM for the gated norm) on real tensors of the checkpoint: the int8
-// embedding, the RMSNorms, rotary embeddings and the feed-forward half of layer 0. Needs
+// The layer kernels on the host against references from the model code (transformers,
+// compressed-tensors, and vLLM for the gated and the fused add norms) on real tensors of the
+// checkpoint: the int8 embedding, the RMSNorms, the int8 lm_head, rotary embeddings and the
+// feed-forward half of layer 0. Needs
 // COOKILLM_MODEL_DIR and COOKILLM_REF_DIR in host.env and references from tools/ref/make_refs.sh;
 // skipped otherwise.
 
@@ -10,6 +11,7 @@
 #include "io/model_config.hpp"
 #include "kernels/elementwise.hpp"
 #include "kernels/embedding.hpp"
+#include "kernels/int8_linear.hpp"
 #include "kernels/norm.hpp"
 #include "kernels/rope.hpp"
 #include "model/mlp.hpp"
@@ -82,9 +84,11 @@ TEST_F(LayerOpsReference, EmbeddingMatchesCompressedTensorsExactly) {
   EXPECT_EQ(testing::to_float(out), rows_ref->values);
 }
 
+enum class NormKind { kPlain, kGated, kAddResidual };
+
 struct NormCase {
   const char* layer;
-  bool gated;
+  NormKind kind;
 };
 
 class NormReference : public LayerOpsReference, public ::testing::WithParamInterface<NormCase> {};
@@ -102,24 +106,63 @@ TEST_P(NormReference, MatchesTheReference) {
   const TensorView x_view = host_view(x.data(), DType::kBF16, {rows, dim});
   const auto eps = static_cast<float>(config_.text.rms_norm_eps);
   Status status;
-  if (GetParam().gated) {
+  const std::vector<std::uint16_t>* result = &out;
+  switch (GetParam().kind) {
+  case NormKind::kPlain:
+    status = rms_norm(backend_, out_view, x_view, weight, eps);
+    break;
+  case NormKind::kGated: {
     COOKILLM_REF_OR_SKIP(gate_ref, "norms/" + layer + ".gate.npy");
     std::vector<std::uint16_t> gate = testing::bf16_values(*gate_ref);
     status = rms_norm_gated(backend_, out_view, x_view,
                             host_view(gate.data(), DType::kBF16, {rows, dim}), weight, eps);
-  } else {
-    status = rms_norm(backend_, out_view, x_view, weight, eps);
+    break;
+  }
+  case NormKind::kAddResidual: {
+    COOKILLM_REF_OR_SKIP(residual_ref, "norms/" + layer + ".residual.npy");
+    COOKILLM_REF_OR_SKIP(residual_out_ref, "norms/" + layer + ".residual_out.npy");
+    std::vector<std::uint16_t> residual = testing::bf16_values(*residual_ref);
+    // In place, as the model runs it.
+    status = add_rms_norm(backend_, x_view, host_view(residual.data(), DType::kBF16, {rows, dim}),
+                          x_view, weight, eps);
+    ASSERT_TRUE(status.is_ok()) << status.to_string();
+    // A float32 sum of two bf16 values, rounded once, has a single right answer.
+    EXPECT_EQ(testing::to_float(residual), residual_out_ref->values);
+    result = &x;
+    break;
+  }
   }
   ASSERT_TRUE(status.is_ok()) << status.to_string();
   const testing::StepStats stats =
-      testing::compare_bf16_steps(testing::to_float(out), y_ref->values, 1.0);
+      testing::compare_bf16_steps(testing::to_float(*result), y_ref->values, 1.0);
   EXPECT_EQ(stats.violations, 0u) << stats.to_string();
 }
 
 INSTANTIATE_TEST_SUITE_P(Layers, NormReference,
-                         ::testing::Values(NormCase{"layers.0.input_layernorm", false},
-                                           NormCase{"layers.3.self_attn.q_norm", false},
-                                           NormCase{"layers.0.linear_attn.norm", true}));
+                         ::testing::Values(NormCase{"layers.0.input_layernorm", NormKind::kPlain},
+                                           NormCase{"layers.3.self_attn.q_norm", NormKind::kPlain},
+                                           NormCase{"layers.0.linear_attn.norm", NormKind::kGated},
+                                           NormCase{"layers.0.post_attention_layernorm",
+                                                    NormKind::kAddResidual},
+                                           NormCase{"norm", NormKind::kAddResidual}));
+
+TEST_F(LayerOpsReference, LmHeadMatchesTheReference) {
+  COOKILLM_REF_OR_SKIP(x_ref, "lm_head/lm_head.x.npy");
+  COOKILLM_REF_OR_SKIP(y_ref, "lm_head/lm_head.y.npy");
+  const TensorView weight = testing::mapped_tensor(*checkpoint_, "lm_head.weight_packed").value();
+  const TensorView scales = testing::mapped_tensor(*checkpoint_, "lm_head.weight_scale").value();
+  const Int8Linear head = make_int8_linear(backend_, weight, scales, 128).value();
+  const std::int64_t rows = x_ref->shape[0];
+  std::vector<std::uint16_t> x = testing::bf16_values(*x_ref);
+  std::vector<std::uint16_t> out(static_cast<std::size_t>(rows * head.out_features));
+  const Status status =
+      int8_linear(backend_, host_view(out.data(), DType::kBF16, {rows, head.out_features}),
+                  host_view(x.data(), DType::kBF16, {rows, head.in_features}), head);
+  ASSERT_TRUE(status.is_ok()) << status.to_string();
+  const testing::CloseStats stats = testing::compare_bf16_sum(testing::to_float(out), y_ref->values,
+                                                              testing::kLinearAbsoluteOfRms);
+  EXPECT_EQ(stats.violations, 0u) << stats.to_string();
+}
 
 RopeTable checkpoint_rope_table(const ModelConfig& config) {
   RopeParams params;

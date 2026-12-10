@@ -7,8 +7,13 @@ bf16 inputs.
                   silu(gate)) in float32, rounded once, on layers.0.linear_attn.norm (128).
                   transformers' Qwen3_5RMSNormGated rounds three times; vLLM, which serves the
                   model, rounds once, and the engine follows vLLM.
+  add_rms_norm    vLLM's fused_add_rms_norm, which every decoder layer and the final norm run:
+                  sum = x + residual in float32, residual_out = bf16(sum), and
+                  y = bf16(sum / rms(sum) * (1 + w)) from the unrounded sum, on
+                  layers.0.post_attention_layernorm and the final norm (5120).
 
-Writes <name>.x.npy, <name>.y.npy and for the gated norm <name>.gate.npy, all float32.
+Writes <name>.x.npy, <name>.y.npy, for the gated norm <name>.gate.npy and for the fused add
+<name>.residual.npy and <name>.residual_out.npy, all float32.
 
 usage: norms.py <model_dir> <out_dir>
 """
@@ -31,7 +36,18 @@ NORMS = [
     ("rms_norm", "model.language_model.layers.0.input_layernorm"),
     ("rms_norm", "model.language_model.layers.3.self_attn.q_norm"),
     ("rms_norm_gated", "model.language_model.layers.0.linear_attn.norm"),
+    ("add_rms_norm", "model.language_model.layers.0.post_attention_layernorm"),
+    ("add_rms_norm", "model.language_model.norm"),
 ]
+
+
+def add_rms_norm(x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor,
+                 eps: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """vLLM's fused_add_rms_norm as GemmaRMSNorm calls it, with weight 1 + w in float32."""
+    total = x.float() + residual.float()
+    variance = total.pow(2).mean(-1, keepdim=True)
+    y = total * torch.rsqrt(variance + eps) * (weight.float() + 1.0)
+    return y.to(torch.bfloat16), total.to(torch.bfloat16)
 
 
 def rms_norm_gated(x: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor,
@@ -64,6 +80,13 @@ def main() -> int:
             module = Qwen3_5RMSNorm(dim, eps=eps)
             module.weight.data = weight.clone()
             y = module.to(torch.bfloat16)(x)
+        elif kind == "add_rms_norm":
+            # The residual stream grows over the layers, so it is larger than the update.
+            residual = (torch.randn(ROWS, dim, generator=generator) * magnitude * 8).to(
+                torch.bfloat16)
+            y, residual_out = add_rms_norm(x, residual, weight, eps)
+            np.save(out_dir / f"{layer}.residual.npy", residual.float().numpy())
+            np.save(out_dir / f"{layer}.residual_out.npy", residual_out.float().numpy())
         else:
             gate = (torch.randn(ROWS, dim, generator=generator) * 3).to(torch.bfloat16)
             y = rms_norm_gated(x, gate, weight, eps)

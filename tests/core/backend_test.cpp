@@ -3,6 +3,7 @@
 #include "core/host_backend.hpp"
 
 #include <array>
+#include <cstdint>
 #include <string>
 
 #include <gtest/gtest.h>
@@ -19,6 +20,10 @@ TEST(HostBackend, RunsOnTheHostWithHostMemory) {
   auto buffer = DeviceBuffer::create(backend.allocator(), 512);
   ASSERT_TRUE(buffer.is_ok()) << buffer.status().to_string();
   EXPECT_EQ(buffer.value().device(), Device::kHost);
+
+  std::array<std::uint8_t, 8> bytes = {1, 2, 3, 4, 5, 6, 7, 8};
+  ASSERT_TRUE(backend.fill_zero(bytes.data() + 2, 4).is_ok());
+  EXPECT_EQ(bytes, (std::array<std::uint8_t, 8>{1, 2, 0, 0, 0, 0, 7, 8}));
 }
 
 TEST(RequireDevice, AcceptsViewsOnTheBackendDevice) {

@@ -42,6 +42,44 @@ TEST(RmsNorm, ScalesByOnePlusTheWeight) {
   EXPECT_EQ(bf16_bits_to_float(out[7]), 1.5f);
 }
 
+TEST(AddRmsNorm, NormsTheUnroundedSumAndKeepsTheRoundedOne) {
+  HostBackend backend;
+  // 1 + 2^-9 rounds to 1 in bf16. Normed from the float32 sum, the second value is 0.34179688;
+  // from the rounded residual it would be 0.34375.
+  std::vector<std::uint16_t> x = bf16({1, 0.25f});
+  std::vector<std::uint16_t> residual = bf16({1.0f / 512, 0});
+  std::vector<std::uint16_t> weight = bf16({0, 0});
+  // In place: out is the same memory as in, as the model runs it.
+  ASSERT_TRUE(add_rms_norm(backend, view(x.data(), DType::kBF16, {1, 2}),
+                           view(residual.data(), DType::kBF16, {1, 2}),
+                           view(x.data(), DType::kBF16, {1, 2}),
+                           view(weight.data(), DType::kBF16, {2}), 1e-6f)
+                  .is_ok());
+  EXPECT_EQ(residual, bf16({1, 0.25f}));
+  EXPECT_EQ(bf16_bits_to_float(x[0]), 1.375f);
+  EXPECT_EQ(bf16_bits_to_float(x[1]), 0.34179688f);
+}
+
+TEST(AddRmsNorm, WithAZeroResidualIsTheNormOfItsInput) {
+  HostBackend backend;
+  std::vector<std::uint16_t> x = bf16({3, 4, 0, -2.5f});
+  std::vector<std::uint16_t> residual(4, 0);
+  std::vector<std::uint16_t> weight = bf16({0, 1, -1, 0.5f});
+  std::vector<std::uint16_t> plain(4);
+  std::vector<std::uint16_t> fused(4);
+  ASSERT_TRUE(rms_norm(backend, view(plain.data(), DType::kBF16, {1, 4}),
+                       view(x.data(), DType::kBF16, {1, 4}), view(weight.data(), DType::kBF16, {4}),
+                       1e-6f)
+                  .is_ok());
+  ASSERT_TRUE(add_rms_norm(backend, view(fused.data(), DType::kBF16, {1, 4}),
+                           view(residual.data(), DType::kBF16, {1, 4}),
+                           view(x.data(), DType::kBF16, {1, 4}),
+                           view(weight.data(), DType::kBF16, {4}), 1e-6f)
+                  .is_ok());
+  EXPECT_EQ(fused, plain);
+  EXPECT_EQ(residual, x);
+}
+
 TEST(RmsNorm, ReadsRowsSpacedApart) {
   HostBackend backend;
   // Two rows of 2 taken from a [2, 4] matrix: columns 2 and 3 are not part of the view.

@@ -36,7 +36,8 @@ add_library(cookillm_io STATIC
   io/mapped_file.cpp
   io/safetensors.cpp
   io/checkpoint.cpp
-  io/model_config.cpp)
+  io/model_config.cpp
+  io/generation_config.cpp)
 target_link_libraries(cookillm_io
   PUBLIC cookillm_core cookillm_json
   PRIVATE cookillm_warnings)
@@ -54,6 +55,7 @@ add_library(cookillm_kernels STATIC
   kernels/attention.cpp
   kernels/dense_linear.cpp
   kernels/gated_delta.cpp
+  kernels/int8_linear.cpp
   kernels/host/dequant_int4.cpp
   kernels/host/int4_linear.cpp
   kernels/host/embedding.cpp
@@ -62,7 +64,8 @@ add_library(cookillm_kernels STATIC
   kernels/host/elementwise.cpp
   kernels/host/attention.cpp
   kernels/host/dense_linear.cpp
-  kernels/host/gated_delta.cpp)
+  kernels/host/gated_delta.cpp
+  kernels/host/int8_linear.cpp)
 target_link_libraries(cookillm_kernels PUBLIC cookillm_core PRIVATE cookillm_warnings)
 if(COOKILLM_ENABLE_CUDA)
   target_sources(cookillm_kernels PRIVATE
@@ -75,6 +78,7 @@ if(COOKILLM_ENABLE_CUDA)
     kernels/cuda/attention.cu
     kernels/cuda/dense_linear.cu
     kernels/cuda/gated_delta.cu
+    kernels/cuda/int8_linear.cu
     kernels/cuda/marlin/marlin_gemm.cu
     kernels/cuda/marlin/marlin_repack.cu
     kernels/cuda/marlin/marlin_kernels_m1.cu
@@ -89,7 +93,18 @@ add_library(cookillm_model STATIC
   model/weights.cpp
   model/mlp.cpp
   model/full_attention.cpp
-  model/gated_deltanet.cpp)
+  model/gated_deltanet.cpp
+  model/decoder_layer.cpp
+  model/model.cpp)
 target_link_libraries(cookillm_model
   PUBLIC cookillm_core cookillm_io cookillm_kernels
+  PRIVATE cookillm_warnings)
+
+# Host bookkeeping, sampling and generation over a loaded model.
+add_library(cookillm_runtime STATIC
+  runtime/sequences.cpp
+  runtime/sampler.cpp
+  runtime/generator.cpp)
+target_link_libraries(cookillm_runtime
+  PUBLIC cookillm_model
   PRIVATE cookillm_warnings)
