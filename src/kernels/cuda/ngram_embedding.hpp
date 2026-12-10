@@ -17,6 +17,6 @@ Status ngram_gate(CudaBackend& backend, const TensorView& gated, const TensorVie
 
 Status ngram_conv_add(CudaBackend& backend, const TensorView& streams, const TensorView& gated,
                       const TensorView& in, const TensorView& state, const TensorView& weight,
-                      std::int64_t dilation, const TensorView& slots);
+                      std::int64_t dilation, const TensorView& slots, const TensorView& after);
 
 } // namespace cookillm::cuda

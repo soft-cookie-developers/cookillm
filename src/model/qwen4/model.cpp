@@ -9,6 +9,7 @@
 #include "model/qwen4/state.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <string>
 #include <string_view>
 
@@ -156,6 +157,76 @@ Result<Cache> create_cache(Backend& backend, DeviceArena& arena, const Config& c
     COOKILLM_ASSIGN_OR_RETURN(cache.ngram, create_ngram_state(backend, arena, config, slots));
   }
   return cache;
+}
+
+std::size_t state_history_bytes(const Config& config, std::int64_t rows) {
+  std::size_t total = 0;
+  for (const bool recurrent : config.recurrent) {
+    total += recurrent ? deltanet_state_bytes(config, rows) : 0;
+  }
+  if (config.ngram.layer >= 0) {
+    total += ngram_state_bytes(config, rows);
+  }
+  return total;
+}
+
+Result<StateHistory> create_state_history(Backend& backend, DeviceArena& arena,
+                                          const Config& config, std::int64_t rows) {
+  if (rows <= 0) {
+    return invalid("a state history needs at least one row");
+  }
+  StateHistory history;
+  history.rows = rows;
+  for (const bool recurrent : config.recurrent) {
+    if (recurrent) {
+      DeltaNetState state;
+      COOKILLM_ASSIGN_OR_RETURN(state, create_deltanet_state(backend, arena, config, rows));
+      history.deltanet.emplace_back(state);
+    } else {
+      history.deltanet.emplace_back();
+    }
+  }
+  if (config.ngram.layer >= 0) {
+    COOKILLM_ASSIGN_OR_RETURN(history.ngram, create_ngram_state(backend, arena, config, rows));
+  }
+  return history;
+}
+
+namespace {
+
+// state[slot] = saved[row]: the per-slot values of one, contiguous in both.
+Status restore_tensor(Backend& backend, const TensorView& state, const TensorView& saved,
+                      std::int64_t slot, std::int64_t row) {
+  const std::int64_t bytes = state.nbytes() / state.shape()[0];
+  return backend.copy_on_device(static_cast<std::byte*>(state.data()) + slot * bytes,
+                                static_cast<const std::byte*>(saved.data()) + row * bytes,
+                                static_cast<std::size_t>(bytes));
+}
+
+} // namespace
+
+Status restore_row(Backend& backend, const Cache& cache, const StateHistory& history,
+                   std::int64_t slot, std::int64_t row) {
+  if (slot < 0 || slot >= cache.slots) {
+    return invalid("slot " + std::to_string(slot) + " is outside the cache");
+  }
+  if (row < 0 || row >= history.rows) {
+    return invalid("row " + std::to_string(row) + " is outside the state history");
+  }
+  for (std::size_t il = 0; il < cache.deltanet.size(); ++il) {
+    if (cache.deltanet[il]) {
+      const DeltaNetState& state = *cache.deltanet[il];
+      const DeltaNetState& saved = *history.deltanet[il];
+      COOKILLM_RETURN_IF_ERROR(restore_tensor(backend, state.conv, saved.conv, slot, row));
+      COOKILLM_RETURN_IF_ERROR(
+          restore_tensor(backend, state.recurrent, saved.recurrent, slot, row));
+    }
+  }
+  if (cache.ngram) {
+    COOKILLM_RETURN_IF_ERROR(
+        restore_tensor(backend, cache.ngram->conv, history.ngram->conv, slot, row));
+  }
+  return Status::ok();
 }
 
 Status clear_slot(Backend& backend, const Cache& cache, std::int64_t slot) {
@@ -337,7 +408,8 @@ Status upload_step(Backend& backend, const HostStep& host, const StepInputs& inp
 
 Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& logits,
                     const StepInputs& inputs, std::span<const Run> long_runs, const Model& model,
-                    const Cache& cache, const TensorView& streams_out) {
+                    const Cache& cache, const TensorView& streams_out,
+                    const StateHistory* history) {
   const Config& config = model.config;
   const std::int64_t n = inputs.tokens.rank() == 1 ? inputs.tokens.shape()[0] : 0;
   const std::int64_t k = inputs.outputs.rank() == 1 ? inputs.outputs.shape()[0] : -1;
@@ -348,6 +420,10 @@ Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& lo
     return invalid(
         "the step inputs must hold n rows and k <= n output rows, and logits be F32 [k, " +
         std::to_string(model.vocab()) + "]");
+  }
+  if (history != nullptr && (n > history->rows || !long_runs.empty())) {
+    return invalid("a step that keeps each row's state has at most " +
+                   std::to_string(history->rows) + " rows and no long run");
   }
   const bool own_streams = streams_out.rank() != 0;
   if (own_streams &&
@@ -410,7 +486,8 @@ Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& lo
       const Layer& layer = model.layers[static_cast<std::size_t>(il)];
       if (model.ngram && il == config.ngram.layer) {
         COOKILLM_RETURN_IF_ERROR(ngram_decode(backend, scratch, streams, inputs.ngram, *model.ngram,
-                                              *cache.ngram, step, config));
+                                              *cache.ngram, step, config,
+                                              history != nullptr ? &*history->ngram : nullptr));
       }
       if (!streams_normed) {
         COOKILLM_RETURN_IF_ERROR(norm_streams(backend, normed, streams, layer.attn_mixer, config));
@@ -422,9 +499,10 @@ Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& lo
       COOKILLM_RETURN_IF_ERROR(
           mix(backend, scratch, x, q8, inject, normed, layer.attn_mixer, config));
       if (layer.recurrent) {
-        COOKILLM_RETURN_IF_ERROR(deltanet_decode(backend, scratch, block, x, q8, layer.deltanet,
-                                                 *cache.deltanet[static_cast<std::size_t>(il)],
-                                                 step, config));
+        COOKILLM_RETURN_IF_ERROR(deltanet_decode(
+            backend, scratch, block, x, q8, layer.deltanet,
+            *cache.deltanet[static_cast<std::size_t>(il)], step, config,
+            history != nullptr ? &*history->deltanet[static_cast<std::size_t>(il)] : nullptr));
       } else {
         COOKILLM_RETURN_IF_ERROR(attention_decode(backend, scratch, block, x, q8, layer.attention,
                                                   *cache.attention[static_cast<std::size_t>(il)],

@@ -36,7 +36,8 @@ __global__ void ngram_gate_kernel(float* gated, const float* key, const float* q
 __global__ void ngram_conv_add_kernel(float* streams, const float* gated, const float* in,
                                       const float* state, std::int64_t slot_count,
                                       const float* weight, const std::int32_t* slots,
-                                      std::int64_t channels, int width, int dilation) {
+                                      std::int64_t channels, int width, int dilation,
+                                      float* after) {
   const std::int64_t t = blockIdx.y;
   const std::int64_t c = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::int32_t slot = slots[t];
@@ -54,6 +55,9 @@ __global__ void ngram_conv_add_kernel(float* streams, const float* gated, const 
   }
   sum += w[width - 1] * in[i];
   streams[i] += gated[i] + sum / (1.0f + expf(-sum));
+  if (after != nullptr) {
+    conv_window_after(in, channels, h, t, c, before, history, after + i * history);
+  }
 }
 
 // Grid (channel chunks, rows): the slot's state moves on past the step (advance_conv_state).
@@ -86,7 +90,7 @@ Status ngram_gate(CudaBackend& backend, const TensorView& gated, const TensorVie
 
 Status ngram_conv_add(CudaBackend& backend, const TensorView& streams, const TensorView& gated,
                       const TensorView& in, const TensorView& state, const TensorView& weight,
-                      std::int64_t dilation, const TensorView& slots) {
+                      std::int64_t dilation, const TensorView& slots, const TensorView& after) {
   const std::int64_t n = streams.shape()[0];
   const std::int64_t channels = streams.shape()[1];
   if (n == 0 || channels == 0) {
@@ -107,7 +111,8 @@ Status ngram_conv_add(CudaBackend& backend, const TensorView& streams, const Ten
       static_cast<float*>(streams.data()), static_cast<const float*>(gated.data()),
       static_cast<const float*>(in.data()), static_cast<const float*>(state.data()),
       state.shape()[0], static_cast<const float*>(weight.data()),
-      static_cast<const std::int32_t*>(slots.data()), channels, width, static_cast<int>(dilation));
+      static_cast<const std::int32_t*>(slots.data()), channels, width, static_cast<int>(dilation),
+      after.rank() != 0 ? static_cast<float*>(after.data()) : nullptr);
   COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
   ngram_state_kernel<<<grid, kThreads, 0, backend.stream()>>>(
       static_cast<const float*>(in.data()), static_cast<float*>(state.data()), state.shape()[0],

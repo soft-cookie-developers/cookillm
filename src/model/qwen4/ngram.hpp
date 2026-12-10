@@ -72,9 +72,10 @@ std::vector<float> ngram_embedding(std::span<const std::int32_t> rows, const Ngr
                                    const NgramConfig& config);
 
 // Adds the block into `streams` (F32 [n, hc, hidden]); `embedding` (F32 [n, ngram width]) holds
-// each token's gathered rows.
+// each token's gathered rows. `after`, when given (a state of at least n slots), takes each row's
+// slot state just after that row, in its slot of the same index.
 Status ngram_decode(Backend& backend, DeviceArena& scratch, const TensorView& streams,
                     const TensorView& embedding, const Ngram& layer, const NgramState& state,
-                    const Step& step, const Config& config);
+                    const Step& step, const Config& config, const NgramState* after = nullptr);
 
 } // namespace cookillm::qwen4

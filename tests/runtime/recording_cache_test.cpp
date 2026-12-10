@@ -22,6 +22,7 @@ public:
   Status copy_to_device(void*, const void*, std::size_t) override { return Status::ok(); }
   Status copy_to_host(void*, const void*, std::size_t) override { return Status::ok(); }
   Status fill_zero(void*, std::size_t) override { return Status::ok(); }
+  Status copy_on_device(void*, const void*, std::size_t) override { return Status::ok(); }
   bool can_record() const override { return recordable; }
   Result<std::unique_ptr<Recording>> record(const std::function<Status()>&) override {
     ++records;

@@ -73,6 +73,12 @@ Status CudaBackend::copy_to_host(void* dst, const void* src, std::size_t bytes) 
   return Status::ok();
 }
 
+Status CudaBackend::copy_on_device(void* dst, const void* src, std::size_t bytes) {
+  COOKILLM_CUDA_RETURN_IF_ERROR(
+      cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream_.get()));
+  return Status::ok();
+}
+
 Status CudaBackend::fill_zero(void* dst, std::size_t bytes) {
   COOKILLM_CUDA_RETURN_IF_ERROR(cudaMemsetAsync(dst, 0, bytes, stream_.get()));
   return Status::ok();

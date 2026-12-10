@@ -686,6 +686,94 @@ TEST_F(Qwen4KernelsGpu, RunsOfOneSlotEqualTheirTokensStepByStep) {
   EXPECT_EQ(device_values<float>(ngram_state), device_values<float>(ngram_state_steps));
 }
 
+// With a history, a step of runs of one slot writes each row's slot state just after that row:
+// on the GPU bit for bit the state the rows taken one step each leave, and on the host the same
+// within float32 rounding.
+TEST_F(Qwen4KernelsGpu, HistoryHoldsEachRowsStateAfterIt) {
+  const std::int64_t key_heads = 16, value_heads = 32, d = 128, width = 4, n = 5;
+  const std::int64_t channels = 2 * key_heads * d + value_heads * d;
+  const std::int64_t hc_channels = 4 * 2048, dilation = 3;
+  const std::vector<std::int32_t> run_slots = {2, 2, 2, 0, 0};
+  Buffer slots = ints(run_slots);
+  Buffer conv_weight = random({channels, width}, 140, 0.5f);
+  Buffer dt_bias = random({value_heads}, 141);
+  Buffer a = random({value_heads}, 142);
+  Buffer conv_state = random({3, channels, width - 1}, 143);
+  Buffer state = random({3, value_heads, d, d}, 144, 0.1f);
+  Buffer ngram_weight = random({hc_channels, width}, 145);
+  Buffer ngram_state = random({3, hc_channels, (width - 1) * dilation}, 146);
+  Buffer qkv = random({n, channels}, 147);
+  Buffer beta_alpha = random({n, 2 * value_heads}, 148, 2.0f);
+  Buffer streams = random({n, hc_channels}, 149);
+  Buffer gated = random({n, hc_channels}, 150);
+  Buffer in = random({n, hc_channels}, 151);
+  // The states before the step, for the one-row steps.
+  Buffer conv_steps = make(DType::kF32, conv_state.shape, host_values<float>(conv_state));
+  Buffer state_steps = make(DType::kF32, state.shape, host_values<float>(state));
+  Buffer ngram_steps = make(DType::kF32, ngram_state.shape, host_values<float>(ngram_state));
+  Buffer streams_steps = make(DType::kF32, streams.shape, host_values<float>(streams));
+
+  Buffer convolved = zeros({n, channels});
+  Buffer out = zeros({n, value_heads, d});
+  Buffer conv_history = zeros({n, channels, width - 1});
+  Buffer state_history = zeros({n, value_heads, d, d});
+  Buffer ngram_history = zeros({n, hc_channels, (width - 1) * dilation});
+  for (Backend* backend : {static_cast<Backend*>(&cpu_), static_cast<Backend*>(&gpu_)}) {
+    const auto view = [&](Buffer& b) { return backend == &gpu_ ? device(b) : host(b); };
+    ASSERT_TRUE(conv1d_silu_f32(*backend, view(convolved), view(qkv), view(conv_state),
+                                view(conv_weight), view(slots), view(conv_history))
+                    .is_ok());
+    ASSERT_TRUE(gated_delta_step_f32(*backend, view(out), view(convolved), view(beta_alpha),
+                                     view(dt_bias), view(a), view(state), view(slots), key_heads,
+                                     1e-6f, view(state_history))
+                    .is_ok());
+    ASSERT_TRUE(ngram_conv_add(*backend, view(streams), view(gated), view(in), view(ngram_state),
+                               view(ngram_weight), dilation, view(slots), view(ngram_history))
+                    .is_ok());
+  }
+  expect_close(conv_history, 4.0f);
+  expect_close(state_history, 64.0f);
+  expect_close(ngram_history, 4.0f);
+
+  // Row t of a history against slot run_slots[t] of `steps` after the first t + 1 one-row steps.
+  const auto expect_row = [&](const Buffer& history, const Buffer& steps, std::int64_t t) {
+    const std::vector<float> rows = device_values<float>(history);
+    const std::vector<float> after = device_values<float>(steps);
+    const std::size_t per_slot = after.size() / 3;
+    const auto slot = static_cast<std::size_t>(run_slots[static_cast<std::size_t>(t)]);
+    EXPECT_TRUE(std::equal(rows.begin() + static_cast<std::ptrdiff_t>(t * per_slot),
+                           rows.begin() + static_cast<std::ptrdiff_t>((t + 1) * per_slot),
+                           after.begin() + static_cast<std::ptrdiff_t>(slot * per_slot)))
+        << "row " << t;
+  };
+  Buffer convolved_step = zeros({1, channels});
+  Buffer out_step = zeros({1, value_heads, d});
+  const Dims row({1, hc_channels});
+  const Dims row_strides({hc_channels, 1});
+  for (std::int64_t t = 0; t < n; ++t) {
+    Buffer slot = ints({run_slots[static_cast<std::size_t>(t)]});
+    ASSERT_TRUE(conv1d_silu_f32(gpu_, device(convolved_step),
+                                device_strided(qkv, t * channels, {1, channels}, {channels, 1}),
+                                device(conv_steps), device(conv_weight), device(slot))
+                    .is_ok());
+    ASSERT_TRUE(gated_delta_step_f32(gpu_, device(out_step), device(convolved_step),
+                                     device_strided(beta_alpha, t * 2 * value_heads,
+                                                    {1, 2 * value_heads}, {2 * value_heads, 1}),
+                                     device(dt_bias), device(a), device(state_steps), device(slot),
+                                     key_heads, 1e-6f)
+                    .is_ok());
+    ASSERT_TRUE(ngram_conv_add(gpu_,
+                               device_strided(streams_steps, t * hc_channels, row, row_strides),
+                               device_strided(gated, t * hc_channels, row, row_strides),
+                               device_strided(in, t * hc_channels, row, row_strides),
+                               device(ngram_steps), device(ngram_weight), dilation, device(slot))
+                    .is_ok());
+    expect_row(conv_history, conv_steps, t);
+    expect_row(state_history, state_steps, t);
+    expect_row(ngram_history, ngram_steps, t);
+  }
+}
+
 TEST_F(Qwen4KernelsGpu, NgramGateAndDilatedConvolutionOverSteps) {
   const std::int64_t hc = 4, dim = 2048, channels = hc * dim, width = 4, dilation = 3;
   Buffer key = random({2, hc, dim}, 60);

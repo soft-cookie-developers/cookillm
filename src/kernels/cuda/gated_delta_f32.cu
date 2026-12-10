@@ -29,7 +29,7 @@ __device__ inline float warp_sum(float value) {
 __global__ void conv1d_silu_f32_kernel(float* out, const float* in, std::int64_t in_stride,
                                        const float* state, std::int64_t slot_count,
                                        const float* weight, const std::int32_t* slots,
-                                       std::int64_t channels, int width) {
+                                       std::int64_t channels, int width, float* saved) {
   const std::int64_t t = blockIdx.y;
   const std::int64_t c = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (c >= channels) {
@@ -51,6 +51,10 @@ __global__ void conv1d_silu_f32_kernel(float* out, const float* in, std::int64_t
   const float xc = in[t * in_stride + c];
   sum += w[history] * xc;
   out[t * channels + c] = sum / (1.0f + expf(-sum));
+  if (saved != nullptr) {
+    conv_window_after(in, in_stride, h, t, c, before, history,
+                      saved + (t * channels + c) * history);
+  }
 }
 
 // Grid (channel chunks, rows): the thread of a run's last row and a channel moves the slot's
@@ -72,7 +76,7 @@ __global__ void gated_delta_step_f32_kernel(float* out, const float* conv, std::
                                             const float* beta_alpha, const float* dt_bias,
                                             const float* a, float* state, std::int64_t slot_count,
                                             const std::int32_t* slots, int n, int key_heads,
-                                            int value_heads, int dim, float eps) {
+                                            int value_heads, int dim, float eps, float* saved) {
   const int h = blockIdx.y;
   const int lane = threadIdx.x % 32;
   const int warp = threadIdx.x / 32;
@@ -123,6 +127,10 @@ __global__ void gated_delta_step_f32_kernel(float* out, const float* conv, std::
     float* s = state + ((static_cast<std::int64_t>(slot) * value_heads + h) * dim) * dim;
     for (int j = row_start + warp; j < row_start + kRowsPerBlock && j < dim; j += kWarps) {
       float* s_row = s + static_cast<std::int64_t>(j) * dim;
+      float* saved_row =
+          saved != nullptr
+              ? saved + ((static_cast<std::int64_t>(t) * value_heads + h) * dim + j) * dim
+              : nullptr;
       float values[kMaxPerLane];
       float dot = 0.0f;
       for (int m = 0; m < per_lane; ++m) {
@@ -137,6 +145,9 @@ __global__ void gated_delta_step_f32_kernel(float* out, const float* conv, std::
         values[m] += k[m] * d;
         if (i < dim) {
           s_row[i] = values[m];
+          if (saved_row != nullptr) {
+            saved_row[i] = values[m];
+          }
         }
         out_dot += values[m] * q[m];
       }
@@ -151,7 +162,8 @@ __global__ void gated_delta_step_f32_kernel(float* out, const float* conv, std::
 } // namespace
 
 Status conv1d_silu_f32(CudaBackend& backend, const TensorView& out, const TensorView& in,
-                       const TensorView& state, const TensorView& weight, const TensorView& slots) {
+                       const TensorView& state, const TensorView& weight, const TensorView& slots,
+                       const TensorView& history) {
   const std::int64_t n = out.shape()[0];
   const std::int64_t channels = out.shape()[1];
   if (n == 0 || channels == 0) {
@@ -174,7 +186,7 @@ Status conv1d_silu_f32(CudaBackend& backend, const TensorView& out, const Tensor
       static_cast<float*>(out.data()), static_cast<const float*>(in.data()), in.strides()[0],
       static_cast<const float*>(state.data()), state.shape()[0],
       static_cast<const float*>(weight.data()), static_cast<const std::int32_t*>(slots.data()),
-      channels, width);
+      channels, width, history.rank() != 0 ? static_cast<float*>(history.data()) : nullptr);
   COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
   conv_state_kernel<<<grid, kThreads, 0, backend.stream()>>>(
       static_cast<const float*>(in.data()), in.strides()[0], static_cast<float*>(state.data()),
@@ -186,7 +198,7 @@ Status conv1d_silu_f32(CudaBackend& backend, const TensorView& out, const Tensor
 Status gated_delta_step_f32(CudaBackend& backend, const TensorView& out, const TensorView& conv,
                             const TensorView& beta_alpha, const TensorView& dt_bias,
                             const TensorView& a, const TensorView& state, const TensorView& slots,
-                            std::int64_t key_heads, float eps) {
+                            std::int64_t key_heads, float eps, const TensorView& history) {
   const std::int64_t n = out.shape()[0];
   const std::int64_t value_heads = out.shape()[1];
   const std::int64_t dim = out.shape()[2];
@@ -203,7 +215,8 @@ Status gated_delta_step_f32(CudaBackend& backend, const TensorView& out, const T
       static_cast<const float*>(beta_alpha.data()), static_cast<const float*>(dt_bias.data()),
       static_cast<const float*>(a.data()), static_cast<float*>(state.data()), state.shape()[0],
       static_cast<const std::int32_t*>(slots.data()), static_cast<int>(n),
-      static_cast<int>(key_heads), static_cast<int>(value_heads), static_cast<int>(dim), eps);
+      static_cast<int>(key_heads), static_cast<int>(value_heads), static_cast<int>(dim), eps,
+      history.rank() != 0 ? static_cast<float*>(history.data()) : nullptr);
   COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
   return Status::ok();
 }

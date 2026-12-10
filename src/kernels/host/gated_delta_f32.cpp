@@ -1,5 +1,6 @@
 #include "kernels/host/gated_delta_f32.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -32,7 +33,7 @@ void l2_normalize(const float* x, float* out, std::int64_t dim, float eps) {
 } // namespace
 
 Status conv1d_silu_f32(const TensorView& out, const TensorView& in, const TensorView& state,
-                       const TensorView& weight, const TensorView& slots) {
+                       const TensorView& weight, const TensorView& slots, const TensorView& after) {
   const std::int64_t n = in.shape()[0];
   const std::int64_t channels = in.shape()[1];
   const std::int64_t width = weight.shape()[1];
@@ -42,6 +43,7 @@ Status conv1d_silu_f32(const TensorView& out, const TensorView& in, const Tensor
   const auto* slot_ids = static_cast<const std::int32_t*>(slots.data());
   auto* s = static_cast<float*>(state.data());
   auto* y = static_cast<float*>(out.data());
+  auto* saved = after.rank() != 0 ? static_cast<float*>(after.data()) : nullptr;
   for (std::int64_t t = 0; t < n; ++t) {
     COOKILLM_RETURN_IF_ERROR(check_slot(slot_ids[t], state.shape()[0]));
     for (std::int64_t c = 0; c < channels; ++c) {
@@ -58,6 +60,10 @@ Status conv1d_silu_f32(const TensorView& out, const TensorView& in, const Tensor
       }
       h[history - 1] = xc;
     }
+    if (saved != nullptr) {
+      const float* from = s + slot_ids[t] * channels * history;
+      std::copy(from, from + channels * history, saved + t * channels * history);
+    }
   }
   return Status::ok();
 }
@@ -65,7 +71,7 @@ Status conv1d_silu_f32(const TensorView& out, const TensorView& in, const Tensor
 Status gated_delta_step_f32(const TensorView& out, const TensorView& conv,
                             const TensorView& beta_alpha, const TensorView& dt_bias,
                             const TensorView& a, const TensorView& state, const TensorView& slots,
-                            std::int64_t key_heads, float eps) {
+                            std::int64_t key_heads, float eps, const TensorView& history) {
   const std::int64_t n = out.shape()[0];
   const std::int64_t value_heads = out.shape()[1];
   const std::int64_t dim = out.shape()[2];
@@ -116,6 +122,11 @@ Status gated_delta_step_f32(const TensorView& out, const TensorView& conv,
         }
         y[(t * value_heads + h) * dim + j] = dot * scale;
       }
+    }
+    if (history.rank() != 0) {
+      const std::int64_t size = value_heads * dim * dim;
+      const float* from = s_all + slot_ids[t] * size;
+      std::copy(from, from + size, static_cast<float*>(history.data()) + t * size);
     }
   }
   return Status::ok();

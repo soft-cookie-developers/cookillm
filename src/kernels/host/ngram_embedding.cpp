@@ -36,7 +36,7 @@ void ngram_gate(const TensorView& gated, const TensorView& key, const TensorView
 
 Status ngram_conv_add(const TensorView& streams, const TensorView& gated, const TensorView& in,
                       const TensorView& state, const TensorView& weight, std::int64_t dilation,
-                      const TensorView& slots) {
+                      const TensorView& slots, const TensorView& after) {
   const std::int64_t n = streams.shape()[0];
   const std::int64_t channels = streams.shape()[1];
   const std::int64_t width = weight.shape()[1];
@@ -66,6 +66,11 @@ Status ngram_conv_add(const TensorView& streams, const TensorView& gated, const 
         h[j] = h[j + 1];
       }
       h[history - 1] = xc;
+    }
+    if (after.rank() != 0) {
+      const float* from = s + slot_ids[t] * channels * history;
+      std::copy(from, from + channels * history,
+                static_cast<float*>(after.data()) + t * channels * history);
     }
   }
   return Status::ok();

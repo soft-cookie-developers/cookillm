@@ -49,3 +49,7 @@ endif()
 # How often the multi-token prediction block's draft is the token the trunk chooses (issue #62).
 add_executable(cookillm-mtp-probe mtp_probe/main.cpp)
 target_link_libraries(cookillm-mtp-probe PRIVATE cookillm_app_common cookillm_warnings)
+
+# Greedy decode with and without the MTP block's one-token drafts, timed side by side (issue #62).
+add_executable(cookillm-mtp-bench mtp_bench/main.cpp)
+target_link_libraries(cookillm-mtp-bench PRIVATE cookillm_app_common cookillm_warnings)

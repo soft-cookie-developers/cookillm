@@ -47,7 +47,7 @@ Status ngram_gate(Backend& backend, const TensorView& gated, const TensorView& k
 
 Status ngram_conv_add(Backend& backend, const TensorView& streams, const TensorView& gated,
                       const TensorView& in, const TensorView& state, const TensorView& weight,
-                      std::int64_t dilation, const TensorView& slots) {
+                      std::int64_t dilation, const TensorView& slots, const TensorView& after) {
   constexpr const char* kName = "ngram_conv_add";
   COOKILLM_RETURN_IF_ERROR(check_tensor(backend, streams, kName, "streams", DType::kF32, 2));
   COOKILLM_RETURN_IF_ERROR(check_tensor(backend, gated, kName, "gated", DType::kF32, 2));
@@ -67,13 +67,18 @@ Status ngram_conv_add(Backend& backend, const TensorView& streams, const TensorV
   COOKILLM_RETURN_IF_ERROR(check_shape(
       state, Dims({state.shape()[0], channels, (width - 1) * dilation}), kName, "state"));
   COOKILLM_RETURN_IF_ERROR(check_shape(slots, Dims({n}), kName, "slots"));
+  if (after.rank() != 0) {
+    COOKILLM_RETURN_IF_ERROR(check_tensor(backend, after, kName, "after", DType::kF32, 3));
+    COOKILLM_RETURN_IF_ERROR(
+        check_shape(after, Dims({n, channels, (width - 1) * dilation}), kName, "after"));
+  }
   switch (backend.device()) {
   case Device::kHost:
-    return host::ngram_conv_add(streams, gated, in, state, weight, dilation, slots);
+    return host::ngram_conv_add(streams, gated, in, state, weight, dilation, slots, after);
   case Device::kCuda:
 #if COOKILLM_WITH_CUDA
     return cuda::ngram_conv_add(static_cast<CudaBackend&>(backend), streams, gated, in, state,
-                                weight, dilation, slots);
+                                weight, dilation, slots, after);
 #else
     break;
 #endif
