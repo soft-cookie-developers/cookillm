@@ -60,6 +60,7 @@ add_library(cookillm_kernels STATIC
   kernels/gated_delta.cpp
   kernels/int8_linear.cpp
   kernels/host/dequant_int4.cpp
+  kernels/host/ggml_dequant.cpp
   kernels/host/int4_linear.cpp
   kernels/host/embedding.cpp
   kernels/host/norm.cpp
@@ -69,10 +70,11 @@ add_library(cookillm_kernels STATIC
   kernels/host/dense_linear.cpp
   kernels/host/gated_delta.cpp
   kernels/host/int8_linear.cpp)
-target_link_libraries(cookillm_kernels PUBLIC cookillm_core PRIVATE cookillm_warnings)
+target_link_libraries(cookillm_kernels PUBLIC cookillm_core PRIVATE cookillm_ggml cookillm_warnings)
 if(COOKILLM_ENABLE_CUDA)
   target_sources(cookillm_kernels PRIVATE
     kernels/cuda/dequant_int4.cu
+    kernels/cuda/ggml_dequant.cu
     kernels/cuda/int4_linear.cu
     kernels/cuda/embedding.cu
     kernels/cuda/norm.cu
