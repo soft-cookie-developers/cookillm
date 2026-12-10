@@ -55,6 +55,11 @@ Result<TensorView> load_f32(Backend& backend, DeviceArena& arena, const GgufChec
 // A contiguous tensor from `arena`.
 Result<TensorView> allocate(Backend& backend, DeviceArena& arena, DType dtype, const Dims& shape);
 
+// Room in `scratch` for the q8_1 form of activations F32 [n, cols], for a kernel that writes it as
+// it produces the activations.
+Result<TensorView> allocate_q8(Backend& backend, DeviceArena& scratch, std::int64_t n,
+                               std::int64_t cols);
+
 // The q8_1 form of activations F32 [n, cols] that quantized products read, from `scratch`.
 Result<TensorView> quantize(Backend& backend, DeviceArena& scratch, const TensorView& in);
 

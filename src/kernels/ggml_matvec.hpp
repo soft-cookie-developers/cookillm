@@ -28,6 +28,12 @@ inline constexpr std::int64_t kQ8_1BlockBytes = 36;
 //   out  U8  [rows, cols / 32 * 36]
 Status quantize_q8_1(Backend& backend, const TensorView& out, const TensorView& in);
 
+// Ok when `q8` is on the backend's device, contiguous and fits the q8_1 form of F32 [rows, cols]
+// activations: U8 [rows, cols / 32 * 36], cols a multiple of 32. For the kernels that also write
+// the q8_1 form of what they produce.
+Status check_q8_1_output(const Backend& backend, const TensorView& q8, std::int64_t rows,
+                         std::int64_t cols, const char* kernel, const char* name);
+
 // Whether the products handle `type`: the block formats of the Qwen4 GGUF checkpoint, Q8_0, Q4_K,
 // Q5_K, Q6_K, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS.
 bool ggml_matvec_supports(GgmlType type);

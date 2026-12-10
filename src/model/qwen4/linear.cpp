@@ -142,12 +142,14 @@ Result<TensorView> allocate(Backend& backend, DeviceArena& arena, DType dtype, c
   return TensorView::contiguous(data, dtype, shape, backend.device());
 }
 
+Result<TensorView> allocate_q8(Backend& backend, DeviceArena& scratch, std::int64_t n,
+                               std::int64_t cols) {
+  return allocate(backend, scratch, DType::kU8, Dims({n, cols / 32 * kQ8_1BlockBytes}));
+}
+
 Result<TensorView> quantize(Backend& backend, DeviceArena& scratch, const TensorView& in) {
-  const std::int64_t n = in.shape()[0];
-  const std::int64_t cols = in.shape()[1];
   TensorView q8;
-  COOKILLM_ASSIGN_OR_RETURN(
-      q8, allocate(backend, scratch, DType::kU8, Dims({n, cols / 32 * kQ8_1BlockBytes})));
+  COOKILLM_ASSIGN_OR_RETURN(q8, allocate_q8(backend, scratch, in.shape()[0], in.shape()[1]));
   COOKILLM_RETURN_IF_ERROR(quantize_q8_1(backend, q8, in));
   return q8;
 }

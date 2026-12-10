@@ -2,6 +2,8 @@
 
 #include "cookillm/config.hpp"
 #include "kernels/checks.hpp"
+#include "kernels/ggml_matvec.hpp"
+#include "kernels/host/ggml_matvec.hpp"
 #include "kernels/host/hyper_connection.hpp"
 
 #if COOKILLM_WITH_CUDA
@@ -40,7 +42,7 @@ Status hc_expand(Backend& backend, const TensorView& res, const TensorView& x) {
 }
 
 Status hc_low_rank(Backend& backend, const TensorView& lo, const TensorView& inject,
-                   const TensorView& proj, int hc) {
+                   const TensorView& proj, int hc, const TensorView& lo_q8) {
   constexpr const char* kName = "hc_low_rank";
   COOKILLM_RETURN_IF_ERROR(check_tensor(backend, proj, kName, "proj", DType::kF32, 2));
   COOKILLM_RETURN_IF_ERROR(check_tensor(backend, lo, kName, "lo", DType::kF32, 2));
@@ -57,13 +59,17 @@ Status hc_low_rank(Backend& backend, const TensorView& lo, const TensorView& inj
   COOKILLM_RETURN_IF_ERROR(check_shape(lo, Dims({n, low_rank}), kName, "lo"));
   COOKILLM_RETURN_IF_ERROR(
       check_shape(proj, Dims({n, low_rank + (has_inject ? hc : 0)}), kName, "proj"));
+  if (lo_q8.rank() != 0) {
+    COOKILLM_RETURN_IF_ERROR(check_q8_1_output(backend, lo_q8, n, low_rank, kName, "lo_q8"));
+  }
   switch (backend.device()) {
   case Device::kHost:
     host::hc_low_rank(lo, inject, proj, hc);
+    host::quantize_q8_1_output(lo_q8, lo);
     return Status::ok();
   case Device::kCuda:
 #if COOKILLM_WITH_CUDA
-    return cuda::hc_low_rank(static_cast<CudaBackend&>(backend), lo, inject, proj, hc);
+    return cuda::hc_low_rank(static_cast<CudaBackend&>(backend), lo, inject, proj, hc, lo_q8);
 #else
     break;
 #endif
@@ -73,21 +79,26 @@ Status hc_low_rank(Backend& backend, const TensorView& lo, const TensorView& inj
   return unsupported(kName, backend);
 }
 
-Status hc_mix(Backend& backend, const TensorView& out, const TensorView& xn,
-              const TensorView& gate) {
+Status hc_mix(Backend& backend, const TensorView& out, const TensorView& xn, const TensorView& gate,
+              const TensorView& q8) {
   constexpr const char* kName = "hc_mix";
   COOKILLM_RETURN_IF_ERROR(check_tensor(backend, xn, kName, "xn", DType::kF32, 3));
   COOKILLM_RETURN_IF_ERROR(check_tensor(backend, gate, kName, "gate", DType::kF32, 3));
   COOKILLM_RETURN_IF_ERROR(check_tensor(backend, out, kName, "out", DType::kF32, 2));
   COOKILLM_RETURN_IF_ERROR(check_shape(gate, xn.shape(), kName, "gate"));
   COOKILLM_RETURN_IF_ERROR(check_shape(out, Dims({xn.shape()[0], xn.shape()[2]}), kName, "out"));
+  if (q8.rank() != 0) {
+    COOKILLM_RETURN_IF_ERROR(
+        check_q8_1_output(backend, q8, xn.shape()[0], xn.shape()[2], kName, "q8"));
+  }
   switch (backend.device()) {
   case Device::kHost:
     host::hc_mix(out, xn, gate);
+    host::quantize_q8_1_output(q8, out);
     return Status::ok();
   case Device::kCuda:
 #if COOKILLM_WITH_CUDA
-    return cuda::hc_mix(static_cast<CudaBackend&>(backend), out, xn, gate);
+    return cuda::hc_mix(static_cast<CudaBackend&>(backend), out, xn, gate, q8);
 #else
     break;
 #endif

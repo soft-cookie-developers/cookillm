@@ -16,8 +16,10 @@ namespace cookillm {
 //           spaced apart (one head of a wider projection, for example)
 //   weight  F32 [weight_groups, dim], weight_groups 1 (shared) or `groups` (one per row)
 //   out     F32 [n, groups, dim], contiguous; may be the same memory as a contiguous `in`
+//   q8      U8 [n, groups * dim / 32 * 36], or an empty view: when given, out is also written
+//           there as quantize_q8_1 of out viewed as [n, groups * dim] writes it
 Status rms_norm_f32(Backend& backend, const TensorView& out, const TensorView& in,
-                    const TensorView& weight, float eps);
+                    const TensorView& weight, float eps, const TensorView& q8 = TensorView());
 
 // out = rms_norm(in) * weight * sigmoid(gate), per row of `dim` values: the Gated DeltaNet output
 // norm of Qwen4 (sigmoid output gate).
