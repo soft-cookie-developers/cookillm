@@ -1,11 +1,14 @@
-// cookillm-inspect: print a model directory's parsed config and tensor listing.
+// cookillm-inspect: print a model directory's parsed config and tensor listing, or a GGUF
+// checkpoint's listing.
 //
 //   cookillm-inspect <model_dir>            config summary, then the tensor listing
 //   cookillm-inspect --tensors <model_dir>  tensor listing only
+//   cookillm-inspect <first .gguf file>     tensors and metadata of every file of the checkpoint
 
 #include "cookillm/config.hpp"
 #include "core/build_info.hpp"
 #include "io/checkpoint.hpp"
+#include "io/gguf_checkpoint.hpp"
 #include "io/model_config.hpp"
 #include "report.hpp"
 
@@ -20,7 +23,9 @@
 namespace {
 
 int usage() {
-  std::fputs("usage: cookillm-inspect [--tensors] <model_dir>\n", stderr);
+  std::fputs("usage: cookillm-inspect [--tensors] <model_dir>\n"
+             "       cookillm-inspect <first .gguf file>\n",
+             stderr);
   return 2;
 }
 
@@ -56,6 +61,18 @@ int main(int argc, char** argv) {
   }
   if (model_dir.empty()) {
     return usage();
+  }
+
+  if (model_dir.ends_with(".gguf")) {
+    if (tensors_only) {
+      return usage();
+    }
+    cookillm::Result<cookillm::GgufCheckpoint> gguf = cookillm::GgufCheckpoint::open(model_dir);
+    if (!gguf.is_ok()) {
+      return fail(gguf.status());
+    }
+    std::fputs(cookillm::inspect::gguf_listing(gguf.value()).c_str(), stdout);
+    return 0;
   }
 
   if (!tensors_only) {

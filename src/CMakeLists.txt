@@ -3,6 +3,7 @@ add_library(cookillm_core STATIC
   core/status.cpp
   core/device.cpp
   core/dtype.cpp
+  core/ggml_type.cpp
   core/half.cpp
   core/tensor_view.cpp
   core/allocator.cpp
@@ -30,12 +31,14 @@ if(COOKILLM_ENABLE_CUDA)
     PRIVATE cookillm_warnings)
 endif()
 
-# Model files: config.json, safetensors shards and their index.
+# Model files: config.json, safetensors shards and their index, and GGUF files.
 add_library(cookillm_io STATIC
   io/json_file.cpp
   io/mapped_file.cpp
   io/safetensors.cpp
   io/checkpoint.cpp
+  io/gguf.cpp
+  io/gguf_checkpoint.cpp
   io/model_config.cpp
   io/generation_config.cpp)
 target_link_libraries(cookillm_io
