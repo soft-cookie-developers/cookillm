@@ -143,6 +143,7 @@ if(COOKILLM_GPU_TESTS)
     gpu/ggml_dequant_gpu_test.cpp
     gpu/ggml_matvec_gpu_test.cpp
     gpu/ggml_matmul_gpu_test.cpp
+    gpu/iq1_m_experts_gpu_test.cpp
     gpu/f32_matmul_gpu_test.cpp
     gpu/gated_delta_chunked_gpu_test.cpp
     gpu/attention_prefill_gpu_test.cpp

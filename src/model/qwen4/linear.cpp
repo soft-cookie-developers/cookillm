@@ -294,14 +294,14 @@ std::int64_t largest_part(const Matrix& matrix) {
 }
 
 // Whether n activation rows times a quantized matrix run through a matrix kernel: more than the
-// matrix-vector kernel takes, of a type with a matrix kernel (llama.cpp has none for IQ1_M and
-// takes it a few rows at a time).
+// matrix-vector kernel takes, of a type with a matrix kernel (none for a dense IQ1_M matrix, which
+// llama.cpp hands to cuBLAS; the model has none).
 bool matrix_kernel(GgmlType type, std::int64_t cols, std::int64_t n) {
   return n > ggml_matvec_max_cols(type, cols) && ggml_matmul_supports(type);
 }
 
 bool experts_matrix_kernel(GgmlType type, std::int64_t tokens) {
-  return tokens > ggml_matvec_experts_max_tokens(type) && ggml_matmul_supports(type);
+  return tokens > ggml_matvec_experts_max_tokens(type) && ggml_matmul_experts_supports(type);
 }
 
 // Whether n activation rows times a BF16 or F32 matrix run through f32_matmul. llama.cpp

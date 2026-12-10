@@ -8,6 +8,7 @@
 #if COOKILLM_WITH_CUDA
 #include "core/cuda_backend.hpp"
 #include "kernels/cuda/ggml_matmul.hpp"
+#include "kernels/cuda/iq1_m_experts.hpp"
 #endif
 
 #include <cstdint>
@@ -38,9 +39,10 @@ std::string type_name(GgmlType type) {
   return std::string(ggml_type_name(type));
 }
 
-// Ok when `type` is one the products run and `cols` values make whole units and whole blocks.
-Status check_type(GgmlType type, std::int64_t cols, const char* kernel) {
-  if (!ggml_matmul_supports(type)) {
+// Ok when `type` is one the products run (`supported`) and `cols` values make whole units and
+// whole blocks.
+Status check_type(GgmlType type, bool supported, std::int64_t cols, const char* kernel) {
+  if (!supported) {
     return invalid(kernel, type_name(type) + " is not supported");
   }
   if (cols <= 0 || cols % kUnitValues != 0 || cols % ggml_block_size(type) != 0) {
@@ -82,7 +84,7 @@ Status check_dense(const Backend& backend, const TensorView& out, const TensorVi
   const std::int64_t n = in.shape()[0];
   const std::int64_t cols = in.shape()[1];
   const std::int64_t rows = weights.shape()[0];
-  COOKILLM_RETURN_IF_ERROR(check_type(type, cols, kernel));
+  COOKILLM_RETURN_IF_ERROR(check_type(type, ggml_matmul_supports(type), cols, kernel));
   COOKILLM_RETURN_IF_ERROR(check_weights(weights, Dims({rows}), type, cols, kernel, weights_name));
   COOKILLM_RETURN_IF_ERROR(check_shape(out, Dims({n, rows}), kernel, "out"));
   if (n <= ggml_matvec_max_cols(type, cols)) {
@@ -108,7 +110,7 @@ Status check_experts(const Backend& backend, const TensorView& out, const Tensor
   const std::int64_t cols = in.shape()[2];
   const std::int64_t experts = weights.shape()[0];
   const std::int64_t rows = weights.shape()[1];
-  COOKILLM_RETURN_IF_ERROR(check_type(type, cols, kernel));
+  COOKILLM_RETURN_IF_ERROR(check_type(type, ggml_matmul_experts_supports(type), cols, kernel));
   COOKILLM_RETURN_IF_ERROR(
       check_weights(weights, Dims({experts, rows}), type, cols, kernel, weights_name));
   COOKILLM_RETURN_IF_ERROR(check_shape(in, Dims({tokens, n_in, cols}), kernel, "in"));
@@ -150,6 +152,10 @@ bool ggml_matmul_supports(GgmlType type) {
   return ggml_matvec_supports(type) && type != GgmlType::kIQ1_M;
 }
 
+bool ggml_matmul_experts_supports(GgmlType type) {
+  return ggml_matvec_supports(type);
+}
+
 std::int64_t ggml_matmul_padding_bytes(GgmlType type, std::int64_t cols) {
   const std::int64_t missing = (kRowPadding - cols % kRowPadding) % kRowPadding;
   return missing == 0 ? 0 : static_cast<std::int64_t>(*ggml_row_bytes(type, missing));
@@ -185,6 +191,9 @@ std::int64_t ggml_matmul_experts_workspace_bytes(const Backend& backend, GgmlTyp
                                                  std::int64_t experts, std::int64_t rows,
                                                  std::int64_t cols) {
 #if COOKILLM_WITH_CUDA
+  if (backend.device() == Device::kCuda && type == GgmlType::kIQ1_M) {
+    return cuda::iq1_m_experts_workspace_bytes(tokens, slots, experts);
+  }
   if (backend.device() == Device::kCuda) {
     return cuda::ggml_matmul_experts_workspace_bytes(static_cast<const CudaBackend&>(backend), type,
                                                      tokens, slots, experts, rows, cols);
@@ -206,6 +215,10 @@ std::int64_t ggml_matmul_experts_glu_workspace_bytes(const Backend& backend, Ggm
                                                      std::int64_t cols) {
   if (backend.device() == Device::kHost) {
     return 0;
+  }
+  if (type == GgmlType::kIQ1_M) {
+    // One kernel takes both products.
+    return ggml_matmul_experts_workspace_bytes(backend, type, tokens, slots, experts, rows, cols);
   }
   return aligned(tokens * slots * rows * static_cast<std::int64_t>(sizeof(float))) +
          ggml_matmul_experts_workspace_bytes(backend, type, tokens, slots, experts, rows, cols);
@@ -295,6 +308,10 @@ Status ggml_matmul_experts(Backend& backend, const TensorView& out, const Tensor
     return Status::ok();
   case Device::kCuda:
 #if COOKILLM_WITH_CUDA
+    if (type == GgmlType::kIQ1_M) {
+      return cuda::iq1_m_experts(static_cast<CudaBackend&>(backend), out, weights, in, ids,
+                                 workspace);
+    }
     return cuda::ggml_matmul_experts(static_cast<CudaBackend&>(backend), out, weights, type, in,
                                      ids, workspace);
 #else
@@ -327,6 +344,9 @@ Status ggml_matmul_experts_glu(Backend& backend, const TensorView& out, const Te
   case Device::kCuda: {
 #if COOKILLM_WITH_CUDA
     auto& cuda = static_cast<CudaBackend&>(backend);
+    if (type == GgmlType::kIQ1_M) {
+      return cuda::iq1_m_experts_glu(cuda, out, gate, up, in, ids, workspace);
+    }
     if (cuda::ggml_matmul_experts_fuses_glu(gate, type, in, ids)) {
       return cuda::ggml_matmul_experts_glu(cuda, out, gate, up, type, in, ids, workspace);
     }

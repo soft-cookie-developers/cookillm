@@ -121,6 +121,7 @@ if(COOKILLM_ENABLE_CUDA)
     kernels/cuda/ggml_dequant.cu
     kernels/cuda/ggml_matvec.cu
     kernels/cuda/ggml_matmul.cu
+    kernels/cuda/iq1_m_experts.cu
     kernels/cuda/int4_linear.cu
     kernels/cuda/embedding.cu
     kernels/cuda/norm.cu
