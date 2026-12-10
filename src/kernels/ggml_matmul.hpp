@@ -24,6 +24,12 @@ namespace cookillm {
 // matrix kernel for.
 bool ggml_matmul_supports(GgmlType type);
 
+// Whether the expert products handle `type`: all of ggml_matvec's types. On CUDA, IQ1_M runs
+// through cookiLLM's own kernel (kernels/cuda/iq1_m_experts.hpp), which rounds its operands to f16
+// as llama.cpp's cuBLAS fallback does but sums in float, so its results agree with llama.cpp's to
+// rounding rather than bit for bit.
+bool ggml_matmul_experts_supports(GgmlType type);
+
 // Bytes of the workspace that ggml_matmul takes on the backend's device for n rows of activations
 // and `rows` weight rows of `cols` values.
 std::int64_t ggml_matmul_workspace_bytes(const Backend& backend, GgmlType type, std::int64_t n,
