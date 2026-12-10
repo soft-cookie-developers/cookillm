@@ -41,7 +41,7 @@ protected:
   }
 
   // The activations of `c` quantized to q8_1 on the device, [rows, cols / 32 * 36].
-  TensorView quantized(const testing::MmvqCase& c, std::int64_t rows, std::int64_t cols) {
+  TensorView quantized(const testing::ProductCase& c, std::int64_t rows, std::int64_t cols) {
     void* x = upload(c.x.values.data(), c.x.values.size() * sizeof(float));
     const std::int64_t q8_bytes = cols / 32 * kQ8_1BlockBytes;
     void* q = arena_.allocate(static_cast<std::size_t>(rows * q8_bytes)).value();
@@ -71,7 +71,7 @@ protected:
 TEST_F(GgmlMatvecGpuTest, MatchesLlamaCppBitForBit) {
   for (const testing::MmvqRef& ref : refs_) {
     void* weights = upload(ref.weights.data(), ref.weights.size());
-    for (const testing::MmvqCase& c : ref.plain) {
+    for (const testing::ProductCase& c : ref.plain) {
       SCOPED_TRACE(std::string(ggml_type_name(ref.type)) + " " + ref.tensor + ", " +
                    std::to_string(c.tokens) + " columns");
       const TensorView in = quantized(c, c.tokens, ref.cols);
@@ -94,7 +94,7 @@ TEST_F(GgmlMatvecGpuTest, ExpertsMatchLlamaCppBitForBit) {
     void* weights = upload(ref.expert_weights.data(), ref.expert_weights.size());
     const TensorView weight_view = device_view(
         weights, DType::kU8, Dims({ref.experts, ref.expert_rows, ref.expert_row_bytes}));
-    for (const testing::MmvqCase& c : ref.expert_cases) {
+    for (const testing::ProductCase& c : ref.expert_cases) {
       SCOPED_TRACE(std::string(ggml_type_name(ref.type)) + " " + ref.expert_tensor + ", " +
                    std::to_string(c.tokens) + " tokens, " + std::to_string(c.n_in) +
                    " activation rows each");
@@ -118,7 +118,7 @@ TEST_F(GgmlMatvecGpuTest, GluMatchesLlamaCppBitForBit) {
     void* gate = upload(ref.weights.data(), ref.weights.size());
     void* up = upload(ref.up_weights.data(), ref.up_weights.size());
     const Dims weight_shape({ref.rows, ref.row_bytes});
-    for (const testing::MmvqCase& c : ref.glu) {
+    for (const testing::ProductCase& c : ref.glu) {
       SCOPED_TRACE(std::string(ggml_type_name(ref.type)) + " " + ref.tensor + ", " +
                    std::to_string(c.tokens) + " columns");
       const TensorView in = quantized(c, c.tokens, ref.cols);
@@ -145,7 +145,7 @@ TEST_F(GgmlMatvecGpuTest, ExpertsGluMatchLlamaCppBitForBit) {
     const TensorView up =
         device_view(upload(ref.expert_up_weights.data(), ref.expert_up_weights.size()), DType::kU8,
                     weight_shape);
-    for (const testing::MmvqCase& c : ref.expert_glu_cases) {
+    for (const testing::ProductCase& c : ref.expert_glu_cases) {
       SCOPED_TRACE(std::string(ggml_type_name(ref.type)) + " " + ref.expert_tensor + ", " +
                    std::to_string(c.tokens) + " tokens, " + std::to_string(c.n_in) +
                    " activation rows each");
@@ -174,7 +174,7 @@ TEST_F(GgmlMatvecGpuTest, ExpertsWithAPartialRowBlockMatchWholeBlocks) {
     }
     constexpr std::int64_t kShort = 33;
     ASSERT_GT(ref.expert_rows, kShort);
-    for (const testing::MmvqCase& c : ref.expert_cases) {
+    for (const testing::ProductCase& c : ref.expert_cases) {
       if (c.n_in != 1 || (c.tokens != 1 && c.tokens != 2)) {
         continue;
       }
@@ -215,7 +215,7 @@ TEST_F(GgmlMatvecGpuTest, NegativeExpertIdsGiveZeroRows) {
     if (ref.expert_cases.empty()) {
       continue;
     }
-    for (const testing::MmvqCase& c : ref.expert_cases) {
+    for (const testing::ProductCase& c : ref.expert_cases) {
       if (c.n_in != 1 || (c.tokens != 1 && c.tokens != 2)) {
         continue;
       }

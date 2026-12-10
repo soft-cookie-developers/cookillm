@@ -1,6 +1,8 @@
 # ggml, from llama.cpp
 
-Block layouts, lookup tables and quantized kernels for the weight formats GGUF files use.
+Block layouts, lookup tables and quantized kernels for the weight formats GGUF files use, and
+llama.cpp's CUDA matrix kernels (MMQ) for products with more columns than a matrix-vector kernel
+takes.
 
 Source: llama.cpp commit 7c02357ab206c079d3aa1a7b58fb8319126ac7c4
 (https://github.com/ggml-org/llama.cpp). Copyright (c) 2023-2026 The ggml authors. Licensed under
@@ -11,6 +13,29 @@ Copied unmodified:
 | Here | In llama.cpp |
 |---|---|
 | include/ggml/ggml-common.h | ggml/src/ggml-common.h |
+| upstream/include/{ggml.h, ggml-alloc.h, ggml-backend.h, ggml-cuda.h, gguf.h} | ggml/include/ (same names) |
+| upstream/src/{ggml-impl.h, ggml-common.h} | ggml/src/ (same names) |
+| upstream/src/ggml-cuda/{common.cuh, convert.cuh, cp-async.cuh, mma.cuh, mmvq.cuh, unary.cuh, vecdotq.cuh} | ggml/src/ggml-cuda/ (same names) |
+| upstream/src/ggml-cuda/{mmid.cu, mmid.cuh, mmq.cu, mmq.cuh, mmq-few.cu, mmq-few.cuh, mmq-load-tiles.cuh, mmq-vec-dot.cuh, mmq-config-*.cuh, quantize.cu, quantize.cuh} | ggml/src/ggml-cuda/ (same names) |
+| upstream/src/ggml-cuda/vendors/cuda.h | ggml/src/ggml-cuda/vendors/cuda.h |
+| upstream/src/ggml-cuda/template-instances/mmq-instance-*.cu (22 files) | ggml/src/ggml-cuda/template-instances/ (same names) |
+
+The upstream/ tree is the include closure of mmq.cu, mmq-few.cu, mmid.cu and quantize.cu (as
+`nvcc -M` lists it), kept in llama.cpp's layout so its relative includes resolve. CMakeLists.txt
+here builds those four files and the instances into the static library cookillm_ggml_cuda,
+compiled with -use_fast_math and -extended-lambda as llama.cpp compiles them.
+
+Added here, in shim/, are the pieces of ggml.c, ggml-backend and ggml-cuda.cu those files call,
+without the rest of the backend:
+
+- ggml_cuda_runtime.cu: ggml_cuda_info() built from cudaGetDeviceProperties, device selection,
+  error reporting, the context constructor, the PDL check, and get_mmvq_mmid_max_batch for NVIDIA
+  GPUs (its tables copied from mmvq.cu). There is no memory pool: the caller installs one.
+- ggml_runtime.cu and ggml_runtime.hpp: type sizes for the block types cookiLLM loads, the tensor
+  shape helpers (ggml_nbytes, ggml_is_contiguous and the like), logging to stderr, and a sentinel
+  weights buffer so llama.cpp's padding checks see cookiLLM's weights as weight buffers.
+
+The library takes about 100 s to build at -j16 (about 18 minutes of CPU) and is about 105 MB.
 
 Adapted into cookiLLM's own sources, with a header naming the origin in each file:
 
@@ -31,3 +56,12 @@ Adapted into cookiLLM's own sources, with a header naming the origin in each fil
   mmvq.cu picks on compute capability 8.6, compiled with -use_fast_math as llama.cpp compiles them.
   Fused gates, biases and scales and the other GPUs' tables are left out, and rows past the end of
   the matrix are neither read nor written.
+- src/kernels/cuda/ggml_matmul.cu: the choice among few-row MMQ, MMQ and the fused gate and up MMQ
+  that ggml_cuda_mul_mat, ggml_cuda_mul_mat_id and ggml_cuda_should_fuse_mul_mat_q (static in
+  ggml-cuda.cu and fusion.cu) make, re-expressed over ggml_tensor descriptors of cookiLLM's
+  tensors, then the vendored entry points called as they are. The SwiGLU after an unfused pair is
+  unary_gated_op_kernel of unary.cu for contiguous floats.
+
+To update, copy the files above from a newer llama.cpp commit (rerun `nvcc -M` on the four
+sources for new includes), keep the shim in step with what they call, and rerun the matrix
+references (tools/ref/make_mmq_refs.sh) and the gpu tests.

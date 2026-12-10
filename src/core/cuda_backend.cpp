@@ -53,7 +53,9 @@ Result<CudaBackend> CudaBackend::create() {
 
   Stream stream;
   COOKILLM_ASSIGN_OR_RETURN(stream, Stream::create());
-  return CudaBackend(std::move(stream), properties);
+  Result<CublasHandle> cublas = CublasHandle::create(stream.get());
+  COOKILLM_RETURN_IF_ERROR(cublas.status());
+  return CudaBackend(std::move(stream), std::move(cublas).value(), properties);
 }
 
 Status CudaBackend::copy_to_device(void* dst, const void* src, std::size_t bytes) {

@@ -1,9 +1,10 @@
 #pragma once
 
 // The backend for one NVIDIA GPU: cudaMalloc memory and one non-blocking stream that all of its
-// kernels are queued on.
+// kernels are queued on, with a cuBLAS handle on the same stream.
 
 #include "core/backend.hpp"
+#include "core/cublas_handle.hpp"
 #include "core/cuda_allocator.hpp"
 #include "core/stream.hpp"
 
@@ -25,7 +26,7 @@ struct CudaDeviceProperties {
 
 class CudaBackend final : public Backend {
 public:
-  // Creates the stream on the current CUDA device and reads its properties.
+  // Creates the stream and the cuBLAS handle on the current CUDA device and reads its properties.
   static Result<CudaBackend> create();
 
   CudaBackend(CudaBackend&&) = default;
@@ -48,14 +49,18 @@ public:
   // The stream this backend's kernels are launched on.
   cudaStream_t stream() const { return stream_.get(); }
 
+  // The cuBLAS handle whose work is queued on stream().
+  cublasHandle_t cublas() const { return cublas_.get(); }
+
   const CudaDeviceProperties& properties() const { return properties_; }
 
 private:
-  CudaBackend(Stream stream, CudaDeviceProperties properties)
-      : stream_(std::move(stream)), properties_(properties) {}
+  CudaBackend(Stream stream, CublasHandle cublas, CudaDeviceProperties properties)
+      : stream_(std::move(stream)), cublas_(std::move(cublas)), properties_(properties) {}
 
   CudaAllocator allocator_;
   Stream stream_;
+  CublasHandle cublas_; // after stream_, so it is destroyed first
   CudaDeviceProperties properties_;
 };
 

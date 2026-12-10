@@ -17,17 +17,18 @@ target_include_directories(cookillm_core PUBLIC
   ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_link_libraries(cookillm_core PRIVATE cookillm_warnings)
 
-# The CUDA backend: error checks, the cudaMalloc allocator, streams, the backend class and build
-# info.
+# The CUDA backend: error checks, the cudaMalloc allocator, streams, the cuBLAS handle, the
+# backend class and build info.
 if(COOKILLM_ENABLE_CUDA)
   add_library(cookillm_core_cuda STATIC
     core/cuda_check.cpp
     core/cuda_allocator.cpp
     core/stream.cpp
+    core/cublas_handle.cpp
     core/cuda_backend.cpp
     core/cuda_build_info.cu)
   target_link_libraries(cookillm_core_cuda
-    PUBLIC cookillm_core CUDA::cudart
+    PUBLIC cookillm_core CUDA::cudart CUDA::cublas
     PRIVATE cookillm_warnings)
 endif()
 
@@ -51,6 +52,7 @@ add_library(cookillm_kernels STATIC
   kernels/checks.cpp
   kernels/dequant.cpp
   kernels/ggml_matvec.cpp
+  kernels/ggml_matmul.cpp
   kernels/linear.cpp
   kernels/embedding.cpp
   kernels/norm.cpp
@@ -61,6 +63,7 @@ add_library(cookillm_kernels STATIC
   kernels/gated_delta.cpp
   kernels/int8_linear.cpp
   kernels/f32_linear.cpp
+  kernels/f32_matmul.cpp
   kernels/f32_norm.cpp
   kernels/f32_norm_rope.cpp
   kernels/f32_activation.cpp
@@ -74,6 +77,7 @@ add_library(cookillm_kernels STATIC
   kernels/host/dequant_int4.cpp
   kernels/host/ggml_dequant.cpp
   kernels/host/ggml_matvec.cpp
+  kernels/host/ggml_matmul.cpp
   kernels/host/int4_linear.cpp
   kernels/host/embedding.cpp
   kernels/host/norm.cpp
@@ -84,6 +88,7 @@ add_library(cookillm_kernels STATIC
   kernels/host/gated_delta.cpp
   kernels/host/int8_linear.cpp
   kernels/host/f32_linear.cpp
+  kernels/host/f32_matmul.cpp
   kernels/host/f32_norm.cpp
   kernels/host/f32_activation.cpp
   kernels/host/f32_rope.cpp
@@ -99,6 +104,7 @@ if(COOKILLM_ENABLE_CUDA)
     kernels/cuda/dequant_int4.cu
     kernels/cuda/ggml_dequant.cu
     kernels/cuda/ggml_matvec.cu
+    kernels/cuda/ggml_matmul.cu
     kernels/cuda/int4_linear.cu
     kernels/cuda/embedding.cu
     kernels/cuda/norm.cu
@@ -109,6 +115,7 @@ if(COOKILLM_ENABLE_CUDA)
     kernels/cuda/gated_delta.cu
     kernels/cuda/int8_linear.cu
     kernels/cuda/f32_linear.cu
+    kernels/cuda/f32_matmul.cu
     kernels/cuda/f32_norm.cu
     kernels/cuda/f32_norm_rope.cu
     kernels/cuda/f32_activation.cu
@@ -125,11 +132,13 @@ if(COOKILLM_ENABLE_CUDA)
     kernels/cuda/marlin/marlin_kernels_m2.cu
     kernels/cuda/marlin/marlin_kernels_m3.cu
     kernels/cuda/marlin/marlin_kernels_m4.cu)
-  target_link_libraries(cookillm_kernels PUBLIC cookillm_core_cuda PRIVATE cookillm_marlin)
-  # The ported llama.cpp matrix-vector kernels round as llama.cpp's build does, which compiles its
-  # CUDA code with -use_fast_math (approximate division, subnormals flushed to zero).
-  set_source_files_properties(kernels/cuda/ggml_matvec.cu PROPERTIES COMPILE_OPTIONS
-                              "$<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math>")
+  target_link_libraries(cookillm_kernels PUBLIC cookillm_core_cuda PRIVATE cookillm_marlin
+                                                                          cookillm_ggml_cuda)
+  # The ported llama.cpp matrix-vector kernels and the SwiGLU after llama.cpp's matrix kernels round
+  # as llama.cpp's build does, which compiles its CUDA code with -use_fast_math (approximate
+  # division, subnormals flushed to zero).
+  set_source_files_properties(kernels/cuda/ggml_matvec.cu kernels/cuda/ggml_matmul.cu
+                              PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-use_fast_math>")
 endif()
 
 # Model-level pieces: moving checkpoint tensors onto a backend and the blocks of a layer.

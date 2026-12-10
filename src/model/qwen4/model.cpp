@@ -7,6 +7,7 @@
 #include "kernels/hyper_connection.hpp"
 #include "model/qwen4/state.hpp"
 
+#include <algorithm>
 #include <string>
 #include <string_view>
 
@@ -19,6 +20,14 @@ Status invalid(const std::string& what) {
 
 std::size_t aligned(std::size_t bytes) {
   return (bytes + kAllocationAlignment - 1) / kAllocationAlignment * kAllocationAlignment;
+}
+
+// The bytes a weight tensor takes in the arena, with the zeros after it. A stack takes its zeros
+// once, so this bounds it.
+std::size_t matrix_bytes(const GgufTensorInfo& info) {
+  return aligned(static_cast<std::size_t>(info.nbytes) +
+                 static_cast<std::size_t>(
+                     padding_bytes(info.type, static_cast<std::int64_t>(info.dims.at(0)))));
 }
 
 // Whether load_model() copies the tensor `name`, and the bytes it takes in the arena.
@@ -39,10 +48,10 @@ std::size_t loaded_bytes(const GgufTensorInfo& info, const Config& config) {
     if (rest == "ple_conv1d.weight" && info.type == GgmlType::kBF16) {
       return aligned(static_cast<std::size_t>(info.elements()) * sizeof(float));
     }
-    return aligned(static_cast<std::size_t>(info.nbytes));
+    return matrix_bytes(info);
   }
   if (name == "token_embd.weight" || name == "output.weight" || name.starts_with("output_hc_")) {
-    return aligned(static_cast<std::size_t>(info.nbytes));
+    return matrix_bytes(info);
   }
   return 0;
 }
@@ -163,7 +172,51 @@ Status clear_slot(Backend& backend, const Cache& cache, std::int64_t slot) {
   return Status::ok();
 }
 
-std::size_t scratch_bytes(const Config& config, std::int64_t n, std::int64_t capacity) {
+namespace {
+
+// The largest workspace any one product of a step of n rows takes.
+std::int64_t products_workspace_bytes(const Backend& backend, const Model& model, std::int64_t n) {
+  const std::int64_t slots = model.config.experts_used;
+  std::int64_t most = 0;
+  const auto mixer = [&](const Mixer& m) {
+    most = std::max({most, linear_workspace_bytes(backend, m.down, n),
+                     linear_workspace_bytes(backend, m.up, n)});
+  };
+  for (const Layer& layer : model.layers) {
+    mixer(layer.attn_mixer);
+    mixer(layer.ffn_mixer);
+    if (layer.recurrent) {
+      const DeltaNet& d = layer.deltanet;
+      most = std::max({most, linear_workspace_bytes(backend, d.qkvz, n),
+                       linear_workspace_bytes(backend, d.beta_alpha, n),
+                       linear_workspace_bytes(backend, d.out, n)});
+    } else {
+      const Attention& a = layer.attention;
+      most = std::max({most, linear_workspace_bytes(backend, a.q, n),
+                       linear_workspace_bytes(backend, a.kv_index, n),
+                       linear_workspace_bytes(backend, a.o, n)});
+    }
+    const Moe& m = layer.moe;
+    most = std::max({most, linear_workspace_bytes(backend, m.router, n),
+                     expert_swiglu_linear_workspace_bytes(backend, m.gate, m.up, n, slots),
+                     expert_linear_workspace_bytes(backend, m.down, n, slots),
+                     linear_workspace_bytes(backend, m.shared_router, n),
+                     swiglu_linear_workspace_bytes(backend, m.shared_gate, m.shared_up, n),
+                     linear_workspace_bytes(backend, m.shared_down, n)});
+  }
+  if (model.ngram) {
+    most = std::max({most, linear_workspace_bytes(backend, model.ngram->key, n),
+                     linear_workspace_bytes(backend, model.ngram->value, n)});
+  }
+  mixer(model.head_mixer);
+  return std::max(most, linear_workspace_bytes(backend, model.output, n));
+}
+
+} // namespace
+
+std::size_t scratch_bytes(const Backend& backend, const Model& model, std::int64_t n,
+                          std::int64_t capacity) {
+  const Config& config = model.config;
   // A bound on what the largest block holds at once: the mixer's normed streams and gate, or the
   // experts' gate, up and down outputs with their q8_1 forms, each a few times the
   // hyper-connection width per token, with an allocation's alignment for each of the few dozen
@@ -182,6 +235,7 @@ std::size_t scratch_bytes(const Config& config, std::int64_t n, std::int64_t cap
       hc_width * sizeof(float) + hc_width / 32 * static_cast<std::size_t>(kQ8_1BlockBytes);
   return static_cast<std::size_t>(n) *
              (per_row + attention_workspace + normed + indexer_scratch_bytes(config, capacity)) +
+         static_cast<std::size_t>(products_workspace_bytes(backend, model, n)) +
          64 * kAllocationAlignment;
 }
 

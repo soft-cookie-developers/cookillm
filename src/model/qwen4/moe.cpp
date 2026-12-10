@@ -57,26 +57,21 @@ Status moe_decode(Backend& backend, DeviceArena& scratch, const TensorView& out,
     COOKILLM_RETURN_IF_ERROR(moe_route(backend, ids, weights, logits));
 
     // Every chosen expert of a token reads the same activations.
+    TensorView x_experts;
+    COOKILLM_ASSIGN_OR_RETURN(
+        x_experts,
+        TensorView::contiguous(x.data(), DType::kF32, Dims({n, 1, config.hidden}), device));
     TensorView x_q8;
     COOKILLM_ASSIGN_OR_RETURN(
         x_q8, TensorView::contiguous(q8.data(), DType::kU8, Dims({n, 1, q8.shape()[1]}), device));
     TensorView gate;
     COOKILLM_ASSIGN_OR_RETURN(gate, allocate(backend, scratch, DType::kF32, Dims({n, k, ffn})));
     COOKILLM_RETURN_IF_ERROR(
-        expert_swiglu_linear(backend, scratch, gate, x_q8, ids, layer.gate, layer.up));
-    TensorView act_rows;
-    COOKILLM_ASSIGN_OR_RETURN(
-        act_rows, TensorView::contiguous(gate.data(), DType::kF32, Dims({n * k, ffn}), device));
-    TensorView act_q8;
-    COOKILLM_ASSIGN_OR_RETURN(act_q8, quantize(backend, scratch, act_rows));
-    TensorView act_q8_slots;
-    COOKILLM_ASSIGN_OR_RETURN(
-        act_q8_slots,
-        TensorView::contiguous(act_q8.data(), DType::kU8, Dims({n, k, act_q8.shape()[1]}), device));
+        expert_swiglu_linear(backend, scratch, gate, x_experts, ids, layer.gate, layer.up, x_q8));
     TensorView routed;
     COOKILLM_ASSIGN_OR_RETURN(routed,
                               allocate(backend, scratch, DType::kF32, Dims({n, k, config.hidden})));
-    COOKILLM_RETURN_IF_ERROR(expert_linear(backend, routed, act_q8_slots, ids, layer.down));
+    COOKILLM_RETURN_IF_ERROR(expert_linear(backend, scratch, routed, gate, ids, layer.down));
 
     TensorView shared_gate;
     COOKILLM_ASSIGN_OR_RETURN(

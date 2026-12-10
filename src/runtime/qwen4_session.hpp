@@ -37,7 +37,8 @@ public:
                                      const Qwen4Limits& limits);
 
   // Bytes of device memory create() takes for `limits`.
-  static std::size_t memory_bytes(const qwen4::Model& model, const Qwen4Limits& limits);
+  static std::size_t memory_bytes(const Backend& backend, const qwen4::Model& model,
+                                  const Qwen4Limits& limits);
 
   // Starts an empty sequence in a cleared slot and returns its id.
   Result<int> add_sequence();
