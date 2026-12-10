@@ -43,6 +43,11 @@ public:
   // logits, [seqs.size(), vocab], row i for seqs[i].
   Result<std::vector<float>> step(std::span<const int> seqs, std::span<const std::int32_t> ids);
 
+  // A step that returns the logits of the entries `outputs` names, in increasing order:
+  // [outputs.size(), vocab], row i for entry outputs[i].
+  Result<std::vector<float>> step(std::span<const int> seqs, std::span<const std::int32_t> ids,
+                                  std::span<const int> outputs);
+
   // The most tokens one step takes: one, as each step advances each sequence by one token.
   int max_step_tokens() const { return 1; }
 

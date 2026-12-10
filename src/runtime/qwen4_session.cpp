@@ -2,7 +2,9 @@
 
 #include "core/allocator.hpp"
 
+#include <cstddef>
 #include <string>
+#include <utility>
 
 namespace cookillm {
 namespace {
@@ -78,8 +80,9 @@ Result<Qwen4Session> Qwen4Session::create(Backend& backend, const qwen4::Model& 
                       inputs, logits);
 }
 
-Result<qwen4::StepInputs> Qwen4Session::inputs_for(std::int64_t n) const {
+Result<qwen4::StepInputs> Qwen4Session::inputs_for(std::int64_t n, std::int64_t k) const {
   qwen4::StepInputs rows;
+  COOKILLM_ASSIGN_OR_RETURN(rows.outputs, first_rows(inputs_.outputs, k));
   COOKILLM_ASSIGN_OR_RETURN(rows.tokens, first_rows(inputs_.tokens, n));
   COOKILLM_ASSIGN_OR_RETURN(rows.slots, first_rows(inputs_.slots, n));
   COOKILLM_ASSIGN_OR_RETURN(rows.positions, first_rows(inputs_.positions, n));
@@ -89,8 +92,34 @@ Result<qwen4::StepInputs> Qwen4Session::inputs_for(std::int64_t n) const {
   return rows;
 }
 
-Result<TensorView> Qwen4Session::logits_for(std::int64_t n) const {
-  return first_rows(logits_, n);
+Result<TensorView> Qwen4Session::logits_for(std::int64_t k) const {
+  return first_rows(logits_, k);
+}
+
+Qwen4Session::~Qwen4Session() {
+  // The uploads of a step still running read its host inputs, which go with the session. Its error,
+  // if any, has no caller left to report to.
+  if (pending_.has_value()) {
+    static_cast<void>(backend_->synchronize());
+  }
+}
+
+Status Qwen4Session::finish_pending() {
+  if (!pending_.has_value()) {
+    return Status::ok();
+  }
+  const Status synced = backend_->synchronize();
+  const std::uint64_t index = pending_->index;
+  pending_.reset();
+  return device_failure(index, synced);
+}
+
+Status Qwen4Session::device_failure(std::uint64_t index, const Status& synced) {
+  if (synced.is_ok()) {
+    return synced;
+  }
+  return Status(synced.code(), "qwen4 session: step " + std::to_string(index) +
+                                   " failed on the device: " + synced.message());
 }
 
 Status Qwen4Session::check(int seq) const {
@@ -121,6 +150,16 @@ Status Qwen4Session::remove_sequence(int seq) {
 
 Result<std::vector<float>> Qwen4Session::step(std::span<const int> seqs,
                                               std::span<const std::int32_t> ids) {
+  std::vector<int> every(seqs.size());
+  for (std::size_t i = 0; i < every.size(); ++i) {
+    every[i] = static_cast<int>(i);
+  }
+  return step(seqs, ids, every);
+}
+
+Result<std::vector<float>> Qwen4Session::step(std::span<const int> seqs,
+                                              std::span<const std::int32_t> ids,
+                                              std::span<const int> outputs) {
   if (seqs.size() != ids.size() || seqs.empty()) {
     return invalid("a step takes one or more tokens, each with its sequence");
   }
@@ -128,10 +167,19 @@ Result<std::vector<float>> Qwen4Session::step(std::span<const int> seqs,
     return invalid("a step of " + std::to_string(seqs.size()) + " tokens is over the " +
                    std::to_string(limits_.max_step_tokens) + " a step takes");
   }
-  // Each run's history: the sequence's tokens, then the run's earlier tokens.
-  std::vector<std::vector<std::int32_t>> histories(seqs.size());
+  for (std::size_t i = 0; i < outputs.size(); ++i) {
+    if (outputs[i] < 0 || static_cast<std::size_t>(outputs[i]) >= seqs.size() ||
+        (i > 0 && outputs[i] <= outputs[i - 1])) {
+      return invalid("the output rows must be rows of the step, in increasing order");
+    }
+  }
+  // Each run's tokens: the sequence's, then the run's. A row's history is the part of them before
+  // its own token, so the run's rows share one copy.
+  std::vector<std::vector<std::int32_t>> run_tokens;
+  run_tokens.reserve(seqs.size());
   std::vector<bool> seen(static_cast<std::size_t>(limits_.max_seqs), false);
   std::vector<qwen4::StepRow> rows;
+  std::size_t run_start = 0;
   for (std::size_t i = 0; i < seqs.size(); ++i) {
     COOKILLM_RETURN_IF_ERROR(check(seqs[i]));
     const auto seq = static_cast<std::size_t>(seqs[i]);
@@ -141,50 +189,77 @@ Result<std::vector<float>> Qwen4Session::step(std::span<const int> seqs,
                      " has entries apart from each other in one step");
     }
     seen[seq] = true;
-    histories[i] = continues ? histories[i - 1] : sequences_[seq].tokens;
-    if (continues) {
-      histories[i].push_back(ids[i - 1]);
+    if (!continues) {
+      run_start = i;
+      std::size_t end = i + 1;
+      while (end < seqs.size() && seqs[end] == seqs[i]) {
+        ++end;
+      }
+      std::vector<std::int32_t> tokens = sequences_[seq].tokens;
+      tokens.insert(tokens.end(), ids.begin() + static_cast<std::ptrdiff_t>(i),
+                    ids.begin() + static_cast<std::ptrdiff_t>(end));
+      run_tokens.push_back(std::move(tokens));
     }
-    if (static_cast<int>(histories[i].size()) >= limits_.max_tokens) {
+    const std::size_t position = sequences_[seq].tokens.size() + (i - run_start);
+    if (static_cast<int>(position) >= limits_.max_tokens) {
       return Status(StatusCode::kOutOfRange,
                     "qwen4 session: sequence " + std::to_string(seqs[i]) + " is full");
     }
     qwen4::StepRow row;
     row.token = ids[i];
     row.slot = seqs[i];
-    row.position = static_cast<std::int32_t>(histories[i].size());
-    row.history = histories[i];
+    row.position = static_cast<std::int32_t>(position);
+    row.history = std::span<const std::int32_t>(run_tokens.back()).first(position);
+    row.logits = false;
     rows.push_back(row);
   }
 
+  for (const int row : outputs) {
+    rows[static_cast<std::size_t>(row)].logits = true;
+  }
+
   const auto n = static_cast<std::int64_t>(rows.size());
+  const auto k = static_cast<std::int64_t>(outputs.size());
   qwen4::HostStep host;
   COOKILLM_ASSIGN_OR_RETURN(host, qwen4::prepare_step(rows, *model_, cache_));
+  // The host's share above ran while the device worked on the step before; it must be done before
+  // this step's inputs replace that one's.
+  COOKILLM_RETURN_IF_ERROR(finish_pending());
+  const std::uint64_t index = steps_++;
   qwen4::StepInputs inputs;
-  COOKILLM_ASSIGN_OR_RETURN(inputs, inputs_for(n));
+  COOKILLM_ASSIGN_OR_RETURN(inputs, inputs_for(n, k));
   TensorView out;
-  COOKILLM_ASSIGN_OR_RETURN(out, logits_for(n));
+  COOKILLM_ASSIGN_OR_RETURN(out, logits_for(k));
   const auto enqueue = [&]() -> Status {
     return qwen4::enqueue_step(*backend_, scratch_, out, inputs, host.long_runs, *model_, cache_);
   };
-  std::vector<float> logits(static_cast<std::size_t>(n * model_->vocab()));
+  std::vector<float> logits(static_cast<std::size_t>(k * model_->vocab()));
   const Status status = [&]() -> Status {
     COOKILLM_RETURN_IF_ERROR(qwen4::upload_step(*backend_, host, inputs));
     if (!backend_->can_record()) {
       COOKILLM_RETURN_IF_ERROR(enqueue());
     } else {
-      std::unique_ptr<Recording>& recording = recordings_[{n, host.long_runs}];
+      std::unique_ptr<Recording>& recording = recordings_[{{n, k}, host.long_runs}];
       if (recording == nullptr) {
         COOKILLM_ASSIGN_OR_RETURN(recording, backend_->record(enqueue));
       }
       COOKILLM_RETURN_IF_ERROR(backend_->replay(*recording));
     }
+    if (logits.empty()) {
+      return Status::ok();
+    }
     return backend_->copy_to_host(logits.data(), out.data(), logits.size() * sizeof(float));
   }();
-  // `host` is read by the uploads until the backend is done.
-  const Status synced = backend_->synchronize();
-  COOKILLM_RETURN_IF_ERROR(status);
-  COOKILLM_RETURN_IF_ERROR(synced);
+  if (status.is_ok() && logits.empty()) {
+    // Nothing to read back: the step runs on while the caller prepares the next one. `host` is
+    // read by the uploads until the backend is done, so the session keeps it until then.
+    pending_ = Pending{index, std::move(host)};
+  } else {
+    // `host` is read by the uploads until the backend is done.
+    const Status synced = backend_->synchronize();
+    COOKILLM_RETURN_IF_ERROR(status);
+    COOKILLM_RETURN_IF_ERROR(device_failure(index, synced));
+  }
   for (std::size_t i = 0; i < seqs.size(); ++i) {
     sequences_[static_cast<std::size_t>(seqs[i])].tokens.push_back(ids[i]);
   }

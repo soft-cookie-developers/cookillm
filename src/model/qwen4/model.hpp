@@ -82,12 +82,14 @@ Status clear_slot(Backend& backend, const Cache& cache, std::int64_t slot);
 
 // One row of a step: a sequence's new token, its slot and position, and the tokens before it in
 // the sequence (oldest first; the n-gram hash reads the last few). Rows that share a slot are one
-// run of that sequence's next tokens: adjacent, at consecutive positions, in order.
+// run of that sequence's next tokens: adjacent, at consecutive positions, in order. A step gives
+// the logits of the rows with `logits` set, which a prompt's rows but its last need not have.
 struct StepRow {
   std::int32_t token = 0;
   std::int32_t slot = 0;
   std::int32_t position = 0;
   std::span<const std::int32_t> history;
+  bool logits = true;
 };
 
 // A decode step in two parts. prepare_step() does the host's share: it checks the rows and
@@ -100,23 +102,27 @@ struct HostStep {
   std::vector<std::int32_t> tokens;
   std::vector<std::int32_t> slots;
   std::vector<std::int32_t> positions;
-  std::vector<float> ngram;   // F32 [n, ngram width]; empty without an n-gram block
-  std::vector<Run> long_runs; // the runs of at least kLongRunTokens rows, in order
+  std::vector<float> ngram;          // F32 [n, ngram width]; empty without an n-gram block
+  std::vector<Run> long_runs;        // the runs of at least kLongRunTokens rows, in order
+  std::vector<std::int32_t> outputs; // the rows whose logits the step gives, in order
 };
 
-// The device copies of a step's inputs: tokens, slots and positions I32 [n], and the n-gram
-// embedding F32 [n, ngram width] (an empty view without an n-gram block).
+// The device copies of a step's inputs: tokens, slots and positions I32 [n], the n-gram
+// embedding F32 [n, ngram width] (an empty view without an n-gram block), and the rows whose logits
+// the step gives, I32 [k].
 struct StepInputs {
   TensorView tokens;
   TensorView slots;
   TensorView positions;
   TensorView ngram;
+  TensorView outputs;
 };
 
 Result<HostStep> prepare_step(std::span<const StepRow> rows, const Model& model,
                               const Cache& cache);
 
-// Device views of `n` rows of step inputs taken from `arena`, and the bytes they take.
+// Device views of step inputs for `n` rows taken from `arena`, and the bytes they take. Their
+// outputs view holds n rows, the most a step can give.
 Result<StepInputs> allocate_step_inputs(Backend& backend, DeviceArena& arena, const Config& config,
                                         std::int64_t n);
 std::size_t step_input_bytes(const Config& config, std::int64_t n);
@@ -130,9 +136,11 @@ Status upload_step(Backend& backend, const HostStep& host, const StepInputs& inp
 std::size_t scratch_bytes(const Backend& backend, const Model& model, std::int64_t n,
                           std::int64_t capacity);
 
-// Queues writing the step's tokens to `cache` and their logits (F32 [n, vocab]) to `logits`.
+// Queues writing the step's tokens to `cache` and the logits of its output rows (F32 [k, vocab],
+// row i for inputs.outputs[i]) to `logits`. With no output rows it gives no logits.
 // `long_runs` are the step's runs of at least kLongRunTokens rows, as prepare_step found them; the
-// launches depend on them, so a recording of this call is valid for steps with the same ones.
+// launches depend on them and on k, so a recording of this call is valid for steps with the same
+// ones and as many output rows.
 // Intermediate memory comes from `scratch` and is given back before returning; at the same
 // starting mark it is the same memory every time.
 Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& logits,
@@ -140,7 +148,8 @@ Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& lo
                     const Cache& cache);
 
 // prepare_step, upload_step and enqueue_step with inputs from `scratch`, then waits for the
-// backend. `scratch` needs scratch_bytes plus step_input_bytes for the rows.
+// backend. `scratch` needs scratch_bytes plus step_input_bytes for the rows, and `logits` holds a
+// row for each row of `rows` that asks for its logits.
 Status decode(Backend& backend, DeviceArena& scratch, const TensorView& logits,
               std::span<const StepRow> rows, const Model& model, const Cache& cache);
 

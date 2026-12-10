@@ -116,6 +116,109 @@ __device__ inline float block_score(const float* q, int heads, const __half* poo
   return score;
 }
 
+// The scores qsa_score_kernel computes, for many rows at once. Each CUDA block takes kRunKeys
+// pooled keys, one per thread, and a group of kRunRows rows. A thread loads its key into registers
+// once for each slot among the group's rows (a run's rows share one), and lane l of a warp scores
+// key k0 + l, so a warp's stores are coalesced. A thread computes a key's score alone, with the
+// same operations in the same order as block_score: the 32 partial sums lane l of block_score
+// forms (four multiply-adds from zero over values 4l to 4l + 3), then the sums of the xor
+// butterfly, which pairs l with l ^ 16, then l ^ 8 and so on (a sum of two floats does not depend
+// on their order), so each score is bit for bit the one block_score gives.
+constexpr int kRunKeys = 256;            // pooled keys per CUDA block, one per thread
+constexpr int kRunRows = 64;             // rows per CUDA block
+constexpr int kRunQueryFloats = 4096;    // the queries of the rows in shared memory at once
+constexpr int kKeyPairs = 128 / 2;       // half2 pairs of a pooled key
+constexpr std::int64_t kRunMinRows = 16; // fewer rows take qsa_score_kernel
+
+// One level of the xor butterfly over the partial sums of 32 lanes, as lane l sees it: l and
+// l + offset (l < offset) add their sums.
+template <int Offset> __device__ inline void butterfly_level(float (&part)[kLanes]) {
+#pragma unroll
+  for (int l = 0; l < Offset; ++l) {
+    part[l] = part[l] + part[l + Offset];
+  }
+}
+
+// The pooled key of block b of a slot, as half2 pairs.
+__device__ inline void load_pooled_key(__half2 (&key)[kKeyPairs], const __half* cache,
+                                       std::int64_t slot, std::int64_t capacity, int ratio, int b) {
+  const auto* src = reinterpret_cast<const uint4*>(
+      cache + ((slot * capacity + static_cast<std::int64_t>(b) * ratio + ratio - 1) * 2 + 1) *
+                  (kKeyPairs * 2));
+#pragma unroll
+  for (int i = 0; i < kKeyPairs / 4; ++i) {
+    const uint4 v = src[i];
+    key[4 * i] = *reinterpret_cast<const __half2*>(&v.x);
+    key[4 * i + 1] = *reinterpret_cast<const __half2*>(&v.y);
+    key[4 * i + 2] = *reinterpret_cast<const __half2*>(&v.z);
+    key[4 * i + 3] = *reinterpret_cast<const __half2*>(&v.w);
+  }
+}
+
+__global__ void __launch_bounds__(kRunKeys)
+    qsa_score_rows_kernel(const float* q, const __half* cache, const std::int32_t* slots,
+                          const std::int32_t* positions, std::int64_t n, std::int64_t slot_count,
+                          std::int64_t capacity, int heads, int ratio, int budget, float weight,
+                          float* workspace) {
+  __shared__ __align__(16) float queries[kRunQueryFloats];
+  const std::int64_t first = static_cast<std::int64_t>(blockIdx.y) * kRunRows;
+  const std::int64_t last = min(first + kRunRows, n);
+  const int b = blockIdx.x * kRunKeys + threadIdx.x;
+  const int dim = kLanes * 4;
+
+  // This thread's key, of slot key_slot; a row of another slot loads its own in its place.
+  __half2 key[kKeyPairs];
+  std::int32_t key_slot = -1;
+  const int rows_per_load = kRunQueryFloats / (heads * dim);
+  for (std::int64_t chunk = first; chunk < last; chunk += rows_per_load) {
+    const std::int64_t chunk_end = min(chunk + rows_per_load, last);
+    __syncthreads();
+    for (std::int64_t i = threadIdx.x; i < (chunk_end - chunk) * heads * dim; i += blockDim.x) {
+      queries[i] = q[chunk * heads * dim + i];
+    }
+    __syncthreads();
+    for (std::int64_t t = chunk; t < chunk_end; ++t) {
+      const std::int32_t slot = slots[t];
+      const std::int32_t pos = positions[t];
+      if (!valid_row(slot, pos, slot_count, capacity)) {
+        continue;
+      }
+      const int blocks = (pos + 1) / ratio;
+      if (blocks <= budget || b >= blocks) {
+        continue;
+      }
+      if (slot != key_slot) {
+        load_pooled_key(key, cache, slot, capacity, ratio, b);
+        key_slot = slot;
+      }
+      const float* qt = queries + (t - chunk) * heads * dim;
+      float score = 0.0f;
+      for (int h = 0; h < heads; ++h) {
+        const float* qh = qt + h * dim;
+        float part[kLanes];
+#pragma unroll
+        for (int l = 0; l < kLanes; ++l) {
+          const float4 qv = *reinterpret_cast<const float4*>(qh + 4 * l);
+          float acc = 0.0f;
+          acc = __fmaf_rn(qv.x, __low2float(key[2 * l]), acc);
+          acc = __fmaf_rn(qv.y, __high2float(key[2 * l]), acc);
+          acc = __fmaf_rn(qv.z, __low2float(key[2 * l + 1]), acc);
+          acc = __fmaf_rn(qv.w, __high2float(key[2 * l + 1]), acc);
+          part[l] = acc;
+        }
+        butterfly_level<16>(part);
+        butterfly_level<8>(part);
+        butterfly_level<4>(part);
+        butterfly_level<2>(part);
+        butterfly_level<1>(part);
+        const float sum = part[0] > 0.0f ? part[0] : 0.0f;
+        score = __fmaf_rn(sum, weight, score);
+      }
+      workspace[t * (capacity / ratio) + b] = score;
+    }
+  }
+}
+
 // The scores of the complete blocks of each row that has more than `budget` of them, one warp per
 // block, into the row's part of the workspace. The grid's y is the token; its x strides over the
 // blocks, so a decode step's one token still spreads over the whole device.
@@ -289,14 +392,25 @@ Status qsa_select(CudaBackend& backend, const TensorView& selected, const Tensor
   // Enough CUDA blocks of score warps to cover the device; each strides over the row's blocks.
   const std::int64_t score_blocks =
       std::min<std::int64_t>((capacity / ratio + kScoreWarps - 1) / kScoreWarps, kScoreGrid);
-  if (capacity / ratio > budget && score_blocks > 0) {
+  const int heads = static_cast<int>(q.shape()[1]);
+  const bool by_groups =
+      n >= kRunMinRows && heads > 0 && kRunQueryFloats % (heads * kLanes * 4) == 0;
+  if (capacity / ratio > budget && by_groups) {
+    const dim3 grid(static_cast<unsigned>((capacity / ratio + kRunKeys - 1) / kRunKeys),
+                    static_cast<unsigned>((n + kRunRows - 1) / kRunRows));
+    qsa_score_rows_kernel<<<grid, kRunKeys, 0, backend.stream()>>>(
+        static_cast<const float*>(q.data()), static_cast<const __half*>(cache.data()),
+        static_cast<const std::int32_t*>(slots.data()),
+        static_cast<const std::int32_t*>(positions.data()), n, cache.shape()[0], capacity, heads,
+        ratio, budget, weight, static_cast<float*>(workspace.data()));
+    COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
+  } else if (capacity / ratio > budget && score_blocks > 0) {
     const dim3 grid(static_cast<unsigned>(score_blocks), static_cast<unsigned>(n));
     qsa_score_kernel<<<grid, kScoreWarps * kLanes, 0, backend.stream()>>>(
         static_cast<const float*>(q.data()), static_cast<const __half*>(cache.data()),
         static_cast<const std::int32_t*>(slots.data()),
-        static_cast<const std::int32_t*>(positions.data()), cache.shape()[0], capacity,
-        static_cast<int>(q.shape()[1]), ratio, budget, weight,
-        static_cast<float*>(workspace.data()));
+        static_cast<const std::int32_t*>(positions.data()), cache.shape()[0], capacity, heads,
+        ratio, budget, weight, static_cast<float*>(workspace.data()));
     COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
   }
   qsa_select_kernel<<<static_cast<unsigned>(n), kSelectThreads, 0, backend.stream()>>>(

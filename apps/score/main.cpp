@@ -69,17 +69,14 @@ Status score(Session& session, std::size_t vocab, double load_seconds,
         ids.push_back(options.ids[p + j]);
       }
     }
-    COOKILLM_ASSIGN_OR_RETURN(logits, session.step(step_seqs, ids));
-    ++prompt_steps;
+    // Only the last step gives logits: those of each sequence's last prompt token, the rows
+    // count - 1 and 2 * count - 1.
+    std::vector<int> outputs;
     if (p + count == options.prompt_tokens) {
-      // The rows of each sequence's last prompt token: count - 1 and 2 * count - 1.
-      std::vector<float> last(2 * vocab);
-      std::copy_n(logits.begin() + static_cast<std::ptrdiff_t>((count - 1) * vocab), vocab,
-                  last.begin());
-      std::copy_n(logits.begin() + static_cast<std::ptrdiff_t>((2 * count - 1) * vocab), vocab,
-                  last.begin() + static_cast<std::ptrdiff_t>(vocab));
-      logits = std::move(last);
+      outputs = {count - 1, 2 * count - 1};
     }
+    COOKILLM_ASSIGN_OR_RETURN(logits, session.step(step_seqs, ids, outputs));
+    ++prompt_steps;
   }
   const double prompt_seconds = seconds_since(prompt_start);
 

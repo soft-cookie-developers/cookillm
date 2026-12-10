@@ -3,6 +3,7 @@
 #include "core/allocator.hpp"
 #include "core/half.hpp"
 
+#include <algorithm>
 #include <string>
 
 namespace cookillm {
@@ -125,6 +126,27 @@ Result<std::vector<float>> Generator::step(std::span<const int> seqs,
   std::vector<float> logits(logit_bits.size());
   for (std::size_t i = 0; i < logits.size(); ++i) {
     logits[i] = bf16_bits_to_float(logit_bits[i]);
+  }
+  return logits;
+}
+
+Result<std::vector<float>> Generator::step(std::span<const int> seqs,
+                                           std::span<const std::int32_t> ids,
+                                           std::span<const int> outputs) {
+  for (std::size_t i = 0; i < outputs.size(); ++i) {
+    if (outputs[i] < 0 || static_cast<std::size_t>(outputs[i]) >= seqs.size() ||
+        (i > 0 && outputs[i] <= outputs[i - 1])) {
+      return invalid("the output rows must be rows of the step, in increasing order");
+    }
+  }
+  std::vector<float> all;
+  COOKILLM_ASSIGN_OR_RETURN(all, step(seqs, ids));
+  const std::size_t vocab = all.size() / seqs.size();
+  std::vector<float> logits(outputs.size() * vocab);
+  for (std::size_t i = 0; i < outputs.size(); ++i) {
+    std::copy_n(all.begin() +
+                    static_cast<std::ptrdiff_t>(static_cast<std::size_t>(outputs[i]) * vocab),
+                vocab, logits.begin() + static_cast<std::ptrdiff_t>(i * vocab));
   }
   return logits;
 }

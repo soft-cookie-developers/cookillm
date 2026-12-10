@@ -1,9 +1,11 @@
 #include "core/cuda_check.hpp"
+#include "kernels/cuda/causal_conv_rows.cuh"
 #include "kernels/cuda/gated_delta_f32.hpp"
 #include "kernels/cuda/launch.hpp"
 #include "kernels/gated_delta_f32.hpp"
 
 #include <cstdint>
+#include <string>
 
 namespace cookillm::cuda {
 namespace {
@@ -20,35 +22,46 @@ __device__ inline float warp_sum(float value) {
   return value;
 }
 
-// One thread per channel, taking the step's rows in order, so that rows of one slot see each
-// other's inputs.
+// Grid (channel chunks, rows), one thread per row and channel. Each output reads the inputs of
+// its run's earlier rows from the step and the rest from the state as the step found it, so rows
+// are independent; conv_state_kernel then moves the state on. The sum is the one a step of one
+// row computes from the state: the products of the history, oldest first, then the input's.
 __global__ void conv1d_silu_f32_kernel(float* out, const float* in, std::int64_t in_stride,
-                                       float* state, std::int64_t slot_count, const float* weight,
-                                       const std::int32_t* slots, std::int64_t channels, int width,
-                                       std::int64_t n) {
+                                       const float* state, std::int64_t slot_count,
+                                       const float* weight, const std::int32_t* slots,
+                                       std::int64_t channels, int width) {
+  const std::int64_t t = blockIdx.y;
+  const std::int64_t c = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (c >= channels) {
+    return;
+  }
+  const std::int32_t slot = slots[t];
+  if (slot < 0 || slot >= slot_count) {
+    out[t * channels + c] = __int_as_float(0x7fc00000);
+    return;
+  }
   const int history = width - 1;
-  for (std::int64_t c = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       c < channels; c += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
-    const float* w = weight + c * width;
-    for (std::int64_t t = 0; t < n; ++t) {
-      const std::int32_t slot = slots[t];
-      if (slot < 0 || slot >= slot_count) {
-        out[t * channels + c] = __int_as_float(0x7fc00000);
-        continue;
-      }
-      float* h = state + (slot * channels + c) * history;
-      const float xc = in[t * in_stride + c];
-      float sum = 0.0f;
-      for (int j = 0; j < history; ++j) {
-        sum += w[j] * h[j];
-      }
-      sum += w[history] * xc;
-      out[t * channels + c] = sum / (1.0f + expf(-sum));
-      for (int j = 0; j + 1 < history; ++j) {
-        h[j] = h[j + 1];
-      }
-      h[history - 1] = xc;
-    }
+  const int before = run_before(slots, t, history);
+  const float* h = state + (slot * channels + c) * history;
+  const float* w = weight + c * width;
+  float sum = 0.0f;
+  for (int j = 0; j < history; ++j) {
+    sum += w[j] * conv_input(in, in_stride, h, t, c, history - j, before, history);
+  }
+  const float xc = in[t * in_stride + c];
+  sum += w[history] * xc;
+  out[t * channels + c] = sum / (1.0f + expf(-sum));
+}
+
+// Grid (channel chunks, rows): the thread of a run's last row and a channel moves the slot's
+// state on (advance_conv_state).
+__global__ void conv_state_kernel(const float* in, std::int64_t in_stride, float* state,
+                                  std::int64_t slot_count, const std::int32_t* slots,
+                                  std::int64_t channels, int width, std::int64_t n) {
+  const std::int64_t t = blockIdx.y;
+  const std::int64_t c = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (c < channels) {
+    advance_conv_state(in, in_stride, state, slot_count, slots, channels, width - 1, t, c, n);
   }
 }
 
@@ -144,14 +157,28 @@ Status conv1d_silu_f32(CudaBackend& backend, const TensorView& out, const Tensor
   if (n == 0 || channels == 0) {
     return Status::ok();
   }
+  if (n > 65535) {
+    return Status(StatusCode::kInvalidArgument,
+                  "conv1d_silu_f32: " + std::to_string(n) + " rows, more than a grid's 65535");
+  }
+  const int width = static_cast<int>(weight.shape()[1]);
+  if (width < 1 || width - 1 > kMaxConvHistory) {
+    return Status(StatusCode::kInvalidArgument, "conv1d_silu_f32: a width of " +
+                                                    std::to_string(width) + ", beyond " +
+                                                    std::to_string(kMaxConvHistory + 1));
+  }
   constexpr int kThreads = 256;
-  const std::int64_t wanted = (channels + kThreads - 1) / kThreads;
-  conv1d_silu_f32_kernel<<<static_cast<unsigned>(wanted < 65535 ? wanted : 65535), kThreads, 0,
-                           backend.stream()>>>(
+  const dim3 grid(static_cast<unsigned>((channels + kThreads - 1) / kThreads),
+                  static_cast<unsigned>(n));
+  conv1d_silu_f32_kernel<<<grid, kThreads, 0, backend.stream()>>>(
       static_cast<float*>(out.data()), static_cast<const float*>(in.data()), in.strides()[0],
-      static_cast<float*>(state.data()), state.shape()[0], static_cast<const float*>(weight.data()),
-      static_cast<const std::int32_t*>(slots.data()), channels, static_cast<int>(weight.shape()[1]),
-      n);
+      static_cast<const float*>(state.data()), state.shape()[0],
+      static_cast<const float*>(weight.data()), static_cast<const std::int32_t*>(slots.data()),
+      channels, width);
+  COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
+  conv_state_kernel<<<grid, kThreads, 0, backend.stream()>>>(
+      static_cast<const float*>(in.data()), in.strides()[0], static_cast<float*>(state.data()),
+      state.shape()[0], static_cast<const std::int32_t*>(slots.data()), channels, width, n);
   COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
   return Status::ok();
 }
