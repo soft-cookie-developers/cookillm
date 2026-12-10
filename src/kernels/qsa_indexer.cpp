@@ -15,6 +15,7 @@
 namespace cookillm {
 
 using kernel_checks::check_shape;
+using kernel_checks::check_strided_rows;
 using kernel_checks::check_tensor;
 using kernel_checks::invalid;
 using kernel_checks::unsupported;
@@ -53,7 +54,7 @@ Status qsa_write_keys(Backend& backend, const TensorView& cache, const TensorVie
   constexpr const char* kName = "qsa_write_keys";
   COOKILLM_RETURN_IF_ERROR(check_cache(backend, cache, kName));
   const std::int64_t dim = cache.shape()[3];
-  COOKILLM_RETURN_IF_ERROR(check_tensor(backend, keys, kName, "keys", DType::kF32, 2));
+  COOKILLM_RETURN_IF_ERROR(check_strided_rows(backend, keys, kName, "keys", DType::kF32, 2));
   const std::int64_t n = keys.shape()[0];
   COOKILLM_RETURN_IF_ERROR(check_shape(keys, Dims({n, dim}), kName, "keys"));
   COOKILLM_RETURN_IF_ERROR(check_tensor(backend, norm, kName, "norm", DType::kF32, 2));

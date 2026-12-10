@@ -27,7 +27,8 @@ namespace cookillm {
 // values of a head.
 inline constexpr std::int64_t kQsaIndexerDim = 128;
 
-// Writes each token's raw key (F32 [n, dim]) at its slot and position, rounded to f16. A token
+// Writes each token's raw key (F32 [n, dim], whose rows may be spaced apart, as some columns of a
+// wider projection) at its slot and position, rounded to f16. A token
 // whose position p completes a block ((p + 1) % ratio == 0) also pools the block's raw keys as
 // llama.cpp does: ((k0 + k1) + k2) + ... in position order, times 1 / ratio, then rms_norm_f32
 // with `norm` (F32 [1, dim]) and eps, then rope_neox_f32 over rotary_dim values with `base` at the

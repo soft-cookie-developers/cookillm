@@ -76,7 +76,7 @@ Status qsa_write_keys(const TensorView& cache, const TensorView& keys, const Ten
     COOKILLM_RETURN_IF_ERROR(check_row(slot_ids[t], pos[t], cache));
     std::uint16_t* raw = cache_row(cache, slot_ids[t], pos[t], 0);
     for (std::int64_t i = 0; i < dim; ++i) {
-      raw[i] = float_to_f16_bits(k[t * dim + i]);
+      raw[i] = float_to_f16_bits(k[t * keys.strides()[0] + i]);
     }
     if ((pos[t] + 1) % ratio != 0) {
       continue;

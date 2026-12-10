@@ -29,10 +29,11 @@ __device__ inline __half* cache_row(__half* cache, std::int64_t slot, std::int64
 // One block per token, thread i on values i, i + blockDim.x, ... Writes the raw key and, when the
 // token completes a block, pools the block into shared memory, norms and rotates it there and
 // stores it in the token's row.
-__global__ void qsa_write_keys_kernel(__half* cache, const float* keys, const std::int32_t* slots,
-                                      const std::int32_t* positions, std::int64_t slot_count,
-                                      std::int64_t capacity, int dim, const float* norm, float eps,
-                                      int ratio, int half_rotary, float theta_scale) {
+__global__ void qsa_write_keys_kernel(__half* cache, const float* keys, std::int64_t key_stride,
+                                      const std::int32_t* slots, const std::int32_t* positions,
+                                      std::int64_t slot_count, std::int64_t capacity, int dim,
+                                      const float* norm, float eps, int ratio, int half_rotary,
+                                      float theta_scale) {
   extern __shared__ float pooled[];
   const std::int64_t t = blockIdx.x;
   const std::int32_t slot = slots[t];
@@ -42,7 +43,7 @@ __global__ void qsa_write_keys_kernel(__half* cache, const float* keys, const st
   }
   __half* raw = cache_row(cache, slot, pos, 0, capacity, dim);
   for (int i = threadIdx.x; i < dim; i += blockDim.x) {
-    raw[i] = __float2half_rn(keys[t * dim + i]);
+    raw[i] = __float2half_rn(keys[t * key_stride + i]);
   }
   if ((pos + 1) % ratio != 0) {
     return;
@@ -231,7 +232,7 @@ Status qsa_write_keys(CudaBackend& backend, const TensorView& cache, const Tenso
   COOKILLM_RETURN_IF_ERROR(check_grid_x(n));
   qsa_write_keys_kernel<<<static_cast<unsigned>(n), rms_norm_threads(dim),
                           static_cast<std::size_t>(dim) * sizeof(float), backend.stream()>>>(
-      static_cast<__half*>(cache.data()), static_cast<const float*>(keys.data()),
+      static_cast<__half*>(cache.data()), static_cast<const float*>(keys.data()), keys.strides()[0],
       static_cast<const std::int32_t*>(slots.data()),
       static_cast<const std::int32_t*>(positions.data()), cache.shape()[0], cache.shape()[1], dim,
       static_cast<const float*>(norm.data()), eps, ratio, static_cast<int>(rotary_dim / 2),
