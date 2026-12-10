@@ -92,7 +92,8 @@ gtest_discover_tests(cookillm_kernel_tests)
 add_executable(cookillm_runtime_tests
   runtime/sampler_test.cpp
   runtime/sequences_test.cpp
-  runtime/logprobs_test.cpp)
+  runtime/logprobs_test.cpp
+  runtime/step_tokens_test.cpp)
 target_link_libraries(cookillm_runtime_tests
   PRIVATE cookillm_runtime GTest::gtest_main cookillm_warnings)
 gtest_discover_tests(cookillm_runtime_tests)

@@ -65,8 +65,14 @@ Status run(const cookillm::perplexity::Options& options) {
   COOKILLM_ASSIGN_OR_RETURN(loaded, cookillm::apps::load_qwen4(options.model_path, options.device));
   cookillm::Qwen4Limits limits;
   limits.max_tokens = options.context;
-  limits.max_step_tokens = options.step_tokens;
   limits.kv = options.kv;
+  limits.max_step_tokens = options.step_tokens;
+  if (limits.max_step_tokens == 0) {
+    COOKILLM_ASSIGN_OR_RETURN(limits.max_step_tokens,
+                              cookillm::apps::default_step_tokens(*loaded, limits));
+  }
+  const int step = limits.max_step_tokens;
+  std::fprintf(stderr, "chunks of %d tokens in steps of %d\n", options.context, step);
   Result<cookillm::Qwen4Session> made =
       cookillm::Qwen4Session::create(*loaded->backend, loaded->model, limits);
   COOKILLM_RETURN_IF_ERROR(made.status());
@@ -84,8 +90,8 @@ Status run(const cookillm::perplexity::Options& options) {
         std::span<const std::int32_t>(options.ids).subspan(static_cast<std::size_t>(chunk) * n, n);
     int seq = 0;
     COOKILLM_ASSIGN_OR_RETURN(seq, session.add_sequence());
-    for (int p = 0; p < n; p += options.step_tokens) {
-      const int count = std::min(options.step_tokens, n - p);
+    for (int p = 0; p < n; p += step) {
+      const int count = std::min(step, n - p);
       const std::vector<int> seqs(static_cast<std::size_t>(count), seq);
       // The rows at positions first to n - 2, each scored against the token after it.
       std::vector<int> outputs;

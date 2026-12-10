@@ -52,6 +52,15 @@ TEST(CudaBackend, RoundTripsBytesThroughAnArena) {
   EXPECT_EQ(back, source);
 }
 
+// An allocation shows in the free memory the device reports.
+TEST(CudaBackend, ReportsFreeMemory) {
+  CudaBackend backend = CudaBackend::create().value();
+  const std::size_t before = backend.free_memory().value().value();
+  DeviceArena arena = DeviceArena::create(backend.allocator(), std::size_t{256} << 20).value();
+  const std::size_t after = backend.free_memory().value().value();
+  EXPECT_GE(before - after, std::size_t{256} << 20);
+}
+
 // Tests in the CudaApiErrors suite make a CUDA API call fail on purpose. tools/gpu/memcheck.sh runs
 // them in their own compute-sanitizer pass with API error reports off, so that the error they
 // expect is not counted while every other test still runs with API errors reported.

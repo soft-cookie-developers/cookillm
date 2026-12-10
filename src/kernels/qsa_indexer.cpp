@@ -103,7 +103,9 @@ std::int64_t qsa_selection_width(std::int64_t top_k, int ratio) {
 }
 
 std::int64_t qsa_select_workspace_bytes(std::int64_t n, std::int64_t capacity, int ratio) {
-  return n * (capacity / ratio) * static_cast<std::int64_t>(sizeof(float));
+  const std::int64_t row_words =
+      capacity / ratio + kQsaSelectHistogramWords + 2 * qsa_select_chunks(capacity, ratio);
+  return n * row_words * static_cast<std::int64_t>(sizeof(float));
 }
 
 Status qsa_select(Backend& backend, const TensorView& selected, const TensorView& counts,

@@ -56,9 +56,14 @@ Status run_qwen4(const cookillm::generate::Options& options) {
   cookillm::Qwen4Limits limits;
   limits.max_tokens = std::max(static_cast<int>(options.prompt_ids.size()) + options.max_new_tokens,
                                options.context);
-  limits.max_step_tokens = options.step_tokens;
   limits.kv = options.kv;
-  std::fprintf(stderr, "window of %d tokens: %.2f GiB of cache and workspace\n", limits.max_tokens,
+  limits.max_step_tokens = options.step_tokens;
+  if (limits.max_step_tokens == 0) {
+    COOKILLM_ASSIGN_OR_RETURN(limits.max_step_tokens,
+                              cookillm::apps::default_step_tokens(*loaded, limits));
+  }
+  std::fprintf(stderr, "window of %d tokens, steps of %d: %.2f GiB of cache and workspace\n",
+               limits.max_tokens, limits.max_step_tokens,
                cookillm::apps::gib(
                    cookillm::Qwen4Session::memory_bytes(*loaded->backend, loaded->model, limits)));
   Result<cookillm::Qwen4Session> made =

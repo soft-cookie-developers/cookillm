@@ -42,6 +42,7 @@ public:
   Status copy_to_device(void* dst, const void* src, std::size_t bytes) override;
   Status copy_to_host(void* dst, const void* src, std::size_t bytes) override;
   Status fill_zero(void* dst, std::size_t bytes) override;
+  Result<std::optional<std::size_t>> free_memory() override;
 
   // Records with CUDA stream capture into an instantiated graph, replayed with cudaGraphLaunch.
   bool can_record() const override { return true; }

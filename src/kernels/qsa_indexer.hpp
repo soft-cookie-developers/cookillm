@@ -51,8 +51,16 @@ Status qsa_write_keys(Backend& backend, const TensorView& cache, const TensorVie
 // The most positions a row selects: top_k / ratio blocks and up to ratio - 1 newest positions.
 std::int64_t qsa_selection_width(std::int64_t top_k, int ratio);
 
-// Bytes of the workspace qsa_select takes for n tokens and a cache of `capacity` positions.
+// Bytes of the workspace qsa_select takes for n tokens and a cache of `capacity` positions. It
+// holds, as 4-byte words: each row's block scores (capacity / ratio), then each row's radix
+// histograms (kQsaSelectHistogramWords), then for each row and each chunk of kQsaSelectChunk
+// scores two counts (kernels/cuda/qsa_indexer.cu splits a row's pick across its chunks).
 std::int64_t qsa_select_workspace_bytes(std::int64_t n, std::int64_t capacity, int ratio);
+inline constexpr std::int64_t kQsaSelectChunk = 1024;
+inline constexpr std::int64_t kQsaSelectHistogramWords = 4 * 256; // four 8-bit radix passes
+inline constexpr std::int64_t qsa_select_chunks(std::int64_t capacity, int ratio) {
+  return (capacity / ratio + kQsaSelectChunk - 1) / kQsaSelectChunk;
+}
 
 // The positions row t of attention reads, for the indexer query q[t] (F32 [n, heads, dim], dim =
 // kQsaIndexerDim, normed and rotated) at slot slots[t] and position p = positions[t]:

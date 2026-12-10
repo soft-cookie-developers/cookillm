@@ -284,6 +284,70 @@ TEST_F(QsaIndexerGpu, SelectsTheSameBlocksAsTheHost) {
   }
 }
 
+// The pick split across many chunks of a row: pooled keys repeat with a period of 37 blocks, so
+// each score is shared by hundreds of blocks in every chunk and the cut falls among ties spread
+// over the whole row; one row's query is zero, so every score is 0 and the lowest blocks win; one
+// row has exactly the budget's blocks and reads every position. 72 rows of 32 chunks make the
+// CUDA blocks take two chunks each, the split used for prompt steps.
+TEST_F(QsaIndexerGpu, PicksAcrossChunksAmongTiesAsTheHost) {
+  const std::int64_t capacity = 131072, heads = 4, top_k = 2048, n = 72;
+  const Dims shape({1, capacity, 2, kDim});
+  std::vector<std::uint16_t> cache(static_cast<std::size_t>(shape.product()));
+  const std::vector<float> keys = random_values(37 * 2 * kDim, 11);
+  for (std::int64_t p = 0; p < capacity; ++p) {
+    const std::int64_t source = (p / kRatio) % 37;
+    for (std::int64_t i = 0; i < 2 * kDim; ++i) {
+      cache[static_cast<std::size_t>(p * 2 * kDim + i)] =
+          float_to_f16_bits(keys[static_cast<std::size_t>(source * 2 * kDim + i)]);
+    }
+  }
+  const std::int64_t width = qsa_selection_width(top_k, kRatio);
+  std::vector<std::int32_t> slot_ids(n, 0);
+  std::vector<std::int32_t> positions = {131071, 70001, 2050, 99998};
+  for (std::int64_t t = 4; t < n; ++t) {
+    positions.push_back(static_cast<std::int32_t>(2047 + (t * 18119) % 129000));
+  }
+  std::vector<float> q = random_values(n * heads * kDim, 12);
+  std::fill(q.begin() + 3 * heads * kDim, q.end(), 0.0f);
+  std::vector<std::int32_t> want(static_cast<std::size_t>(n * width), -1);
+  std::vector<std::int32_t> want_counts(n);
+  std::vector<std::uint8_t> host_workspace(
+      static_cast<std::size_t>(qsa_select_workspace_bytes(n, capacity, kRatio)));
+  ASSERT_TRUE(qsa_select(cpu_, host_view(want, DType::kI32, Dims({n, width})),
+                         host_view(want_counts, DType::kI32, Dims({n})),
+                         host_view(q, DType::kF32, Dims({n, heads, kDim})),
+                         host_view(cache, DType::kF16, shape),
+                         host_view(slot_ids, DType::kI32, Dims({n})),
+                         host_view(positions, DType::kI32, Dims({n})), kRatio, top_k,
+                         1.0f / std::sqrt(128.0f),
+                         host_view(host_workspace, DType::kU8,
+                                   Dims({static_cast<std::int64_t>(host_workspace.size())})))
+                  .is_ok());
+  const TensorView selected =
+      device_copy(std::vector<std::int32_t>(want.size(), -1), DType::kI32, Dims({n, width}));
+  const TensorView counts = device_copy(std::vector<std::int32_t>(n), DType::kI32, Dims({n}));
+  const TensorView workspace =
+      device_copy(std::vector<std::uint8_t>(host_workspace.size(), 0xff), DType::kU8,
+                  Dims({static_cast<std::int64_t>(host_workspace.size())}));
+  ASSERT_TRUE(qsa_select(gpu_, selected, counts,
+                         device_copy(q, DType::kF32, Dims({n, heads, kDim})),
+                         device_copy(cache, DType::kF16, shape),
+                         device_copy(slot_ids, DType::kI32, Dims({n})),
+                         device_copy(positions, DType::kI32, Dims({n})), kRatio, top_k,
+                         1.0f / std::sqrt(128.0f), workspace)
+                  .is_ok());
+  ASSERT_EQ(host_copy<std::int32_t>(counts), want_counts);
+  const std::vector<std::int32_t> got = host_copy<std::int32_t>(selected);
+  for (std::int64_t t = 0; t < n; ++t) {
+    const auto begin = static_cast<std::size_t>(t * width);
+    const auto end = begin + static_cast<std::size_t>(want_counts[static_cast<std::size_t>(t)]);
+    EXPECT_TRUE(std::equal(got.begin() + begin, got.begin() + end, want.begin() + begin))
+        << "row " << t;
+  }
+  // The zero query takes the budget's lowest blocks.
+  EXPECT_EQ(got[static_cast<std::size_t>(3 * width + (top_k - 1))], top_k - 1);
+}
+
 TEST_F(QsaIndexerGpu, AttentionOverASelectionMatchesTheHost) {
   const std::int64_t capacity = 3000, heads = 16, kv_heads = 2, dim = 256;
   const Dims shape({1, capacity, kv_heads, dim});
