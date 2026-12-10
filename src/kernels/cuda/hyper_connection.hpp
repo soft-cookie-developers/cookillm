@@ -10,6 +10,8 @@
 namespace cookillm::cuda {
 
 Status hc_expand(CudaBackend& backend, const TensorView& res, const TensorView& x);
+Status hc_pair(CudaBackend& backend, const TensorView& out, const TensorView& shared,
+               const TensorView& streams);
 
 Status hc_low_rank(CudaBackend& backend, const TensorView& lo, const TensorView& inject,
                    const TensorView& proj, int hc, const TensorView& lo_q8);

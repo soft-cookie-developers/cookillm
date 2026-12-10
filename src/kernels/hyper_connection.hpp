@@ -27,6 +27,15 @@ namespace cookillm {
 //   res  F32 [n, hc, dim], contiguous
 Status hc_expand(Backend& backend, const TensorView& res, const TensorView& x);
 
+// Each stream of a token paired with a vector the streams share: out[t][s] = [shared[t] ;
+// streams[t][s]], the input the multi-token prediction block projects per stream.
+//
+//   shared   F32 [n, dim], contiguous
+//   streams  F32 [n, hc, dim], contiguous
+//   out      F32 [n, hc, 2 * dim], contiguous
+Status hc_pair(Backend& backend, const TensorView& out, const TensorView& shared,
+               const TensorView& streams);
+
 // lo = silu(proj[:, :low_rank] / hc) and, when `inject` is not empty, inject = proj[:, low_rank:]
 // / hc.
 //

@@ -45,3 +45,7 @@ if(COOKILLM_ENABLE_CUDA)
   target_link_libraries(cookillm-bench-attention-prefill
     PRIVATE cookillm_kernels cookillm_core_cuda cookillm_warnings)
 endif()
+
+# How often the multi-token prediction block's draft is the token the trunk chooses (issue #62).
+add_executable(cookillm-mtp-probe mtp_probe/main.cpp)
+target_link_libraries(cookillm-mtp-probe PRIVATE cookillm_app_common cookillm_warnings)

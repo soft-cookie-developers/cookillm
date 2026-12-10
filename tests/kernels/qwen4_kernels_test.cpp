@@ -278,6 +278,20 @@ TEST(HyperConnection, ExpandMixAndCombine) {
     }
   }
 
+  std::vector<float> streams = random_values(n * hc * dim, 12);
+  std::vector<float> paired(n * hc * 2 * dim);
+  ASSERT_TRUE(
+      hc_pair(backend, f32(paired, {n, hc, 2 * dim}), f32(x, {n, dim}), f32(streams, {n, hc, dim}))
+          .is_ok());
+  for (int t = 0; t < n; ++t) {
+    for (int s = 0; s < hc; ++s) {
+      for (int i = 0; i < dim; ++i) {
+        EXPECT_EQ(paired[(t * hc + s) * 2 * dim + i], x[t * dim + i]);
+        EXPECT_EQ(paired[(t * hc + s) * 2 * dim + dim + i], streams[(t * hc + s) * dim + i]);
+      }
+    }
+  }
+
   std::vector<float> proj = random_values(n * (low_rank + hc), 11);
   std::vector<float> lo(n * low_rank);
   std::vector<float> inject(n * hc);

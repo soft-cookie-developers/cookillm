@@ -257,6 +257,11 @@ TEST_F(Qwen4KernelsGpu, HyperConnectionSteps) {
   ASSERT_TRUE(hc_expand(gpu_, device(res), device(x)).is_ok());
   expect_equal<float>(res);
 
+  Buffer paired = zeros({n, hc, 2 * dim});
+  ASSERT_TRUE(hc_pair(cpu_, host(paired), host(x), host(res)).is_ok());
+  ASSERT_TRUE(hc_pair(gpu_, device(paired), device(x), device(res)).is_ok());
+  expect_equal<float>(paired);
+
   Buffer proj = random({n, low_rank + hc}, 16, 4.0f);
   Buffer lo = zeros({n, low_rank});
   Buffer inject = zeros({n, hc});

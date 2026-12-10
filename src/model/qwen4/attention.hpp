@@ -21,6 +21,7 @@
 #include "model/qwen4/step.hpp"
 
 #include <cstdint>
+#include <vector>
 
 namespace cookillm::qwen4 {
 
@@ -33,10 +34,11 @@ struct Indexer {
 
 struct Attention {
   Matrix q; // hidden to heads * 2 * head_dim
-  // The products of the same activations, stacked into one: hidden to the key (kv_heads *
-  // head_dim), the value (as wide), the indexer key (indexer_dim) and the indexer query
-  // (indexer_heads * indexer_dim), in that order.
-  Matrix kv_index;
+  // The products of the same activations: hidden to the key (kv_heads * head_dim), the value (as
+  // wide), the indexer key (indexer_dim) and the indexer query (indexer_heads * indexer_dim), in
+  // that order, stacked so that each stack holds the consecutive ones that share a type. The
+  // trunk's layers keep all four in one type, one stack; the MTP block's are Q4_K and BF16, two.
+  std::vector<Matrix> kv_index;
   Matrix o;          // heads * head_dim to hidden
   TensorView q_norm; // F32 [1, head_dim]
   TensorView k_norm; // F32 [1, head_dim]
@@ -65,6 +67,10 @@ std::size_t indexer_scratch_bytes(const Config& config, std::int64_t capacity);
 // workspace of attention_prefill_f16kv, or 0 when a step of `n` rows has no long run.
 std::size_t attention_prefill_scratch_bytes(const Backend& backend, const Config& config,
                                             std::int64_t n, std::int64_t capacity);
+
+// The most workspace the products of `layer` take from scratch for n rows (linear.hpp).
+std::int64_t attention_linear_workspace_bytes(const Backend& backend, const Attention& layer,
+                                              std::int64_t n);
 
 Result<Attention> load_attention(Backend& backend, DeviceArena& arena,
                                  const GgufCheckpoint& checkpoint, int layer, const Config& config);

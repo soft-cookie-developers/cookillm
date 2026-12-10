@@ -194,9 +194,7 @@ std::int64_t products_workspace_bytes(const Backend& backend, const Model& model
                        linear_workspace_bytes(backend, d.out, n)});
     } else {
       const Attention& a = layer.attention;
-      most = std::max({most, linear_workspace_bytes(backend, a.q, n),
-                       linear_workspace_bytes(backend, a.kv_index, n),
-                       linear_workspace_bytes(backend, a.o, n)});
+      most = std::max(most, attention_linear_workspace_bytes(backend, a, n));
     }
     const Moe& m = layer.moe;
     most = std::max({most, linear_workspace_bytes(backend, m.router, n),
@@ -339,7 +337,7 @@ Status upload_step(Backend& backend, const HostStep& host, const StepInputs& inp
 
 Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& logits,
                     const StepInputs& inputs, std::span<const Run> long_runs, const Model& model,
-                    const Cache& cache) {
+                    const Cache& cache, const TensorView& streams_out) {
   const Config& config = model.config;
   const std::int64_t n = inputs.tokens.rank() == 1 ? inputs.tokens.shape()[0] : 0;
   const std::int64_t k = inputs.outputs.rank() == 1 ? inputs.outputs.shape()[0] : -1;
@@ -350,6 +348,12 @@ Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& lo
     return invalid(
         "the step inputs must hold n rows and k <= n output rows, and logits be F32 [k, " +
         std::to_string(model.vocab()) + "]");
+  }
+  const bool own_streams = streams_out.rank() != 0;
+  if (own_streams &&
+      (streams_out.dtype() != DType::kF32 || !streams_out.is_contiguous() ||
+       streams_out.shape() != Dims({n, static_cast<std::int64_t>(config.hc) * config.hidden}))) {
+    return invalid("streams must be a contiguous F32 [n, hc * hidden] tensor");
   }
   std::int64_t next_row = 0;
   for (const Run& run : long_runs) {
@@ -373,8 +377,14 @@ Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& lo
     COOKILLM_ASSIGN_OR_RETURN(x, allocate(backend, scratch, DType::kF32, hidden));
     COOKILLM_RETURN_IF_ERROR(embed_bf16_f32(backend, x, inputs.tokens, model.embed));
     TensorView streams;
-    COOKILLM_ASSIGN_OR_RETURN(
-        streams, allocate(backend, scratch, DType::kF32, Dims({n, config.hc, config.hidden})));
+    if (own_streams) {
+      COOKILLM_ASSIGN_OR_RETURN(streams, TensorView::contiguous(streams_out.data(), DType::kF32,
+                                                                Dims({n, config.hc, config.hidden}),
+                                                                backend.device()));
+    } else {
+      COOKILLM_ASSIGN_OR_RETURN(
+          streams, allocate(backend, scratch, DType::kF32, Dims({n, config.hc, config.hidden})));
+    }
     COOKILLM_RETURN_IF_ERROR(hc_expand(backend, streams, x));
 
     TensorView block;

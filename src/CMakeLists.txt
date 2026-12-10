@@ -186,7 +186,8 @@ add_library(cookillm_qwen4 STATIC
   model/qwen4/moe.cpp
   model/qwen4/ngram.cpp
   model/qwen4/step.cpp
-  model/qwen4/model.cpp)
+  model/qwen4/model.cpp
+  model/qwen4/mtp.cpp)
 target_link_libraries(cookillm_qwen4
   PUBLIC cookillm_core cookillm_io cookillm_kernels
   PRIVATE cookillm_warnings)
