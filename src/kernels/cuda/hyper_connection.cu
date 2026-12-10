@@ -1,6 +1,7 @@
 #include "core/cuda_check.hpp"
-#include "kernels/cuda/ggml/quantize_q8_1.cuh"
 #include "kernels/cuda/hyper_connection.hpp"
+#include "kernels/cuda/launch.hpp"
+#include "kernels/cuda/rms_norm_row.cuh"
 
 #include <cstdint>
 
@@ -85,6 +86,23 @@ __global__ void hc_combine_kernel(float* res, const float* block, const float* i
 
 #undef COOKILLM_GRID_STRIDE
 
+// One block per stream row (t, s): the update of hc_combine_kernel, then the norm of the updated
+// row as rms_norm_f32_kernel norms it. Each thread norms the values it updated.
+__global__ void hc_combine_norm_kernel(float* res, const float* block, const float* inject,
+                                       float* xn, block_q8_1* xn_q8,
+                                       const float* __restrict__ weight, bool shared_weight,
+                                       std::int64_t hc, std::int64_t dim, float eps) {
+  const std::int64_t row = blockIdx.x;
+  const std::int64_t t = row / hc;
+  const std::int64_t at = row * dim;
+  float* r = res + at;
+  const float* b = block + t * dim;
+  for (std::int64_t i = threadIdx.x; i < dim; i += blockDim.x) {
+    r[i] += b[i] * (2.0f * sigmoid(inject[row]));
+  }
+  rms_norm_row(xn + at, xn_q8, at, r, weight + (shared_weight ? 0 : row % hc) * dim, dim, eps);
+}
+
 } // namespace
 
 Status hc_expand(CudaBackend& backend, const TensorView& res, const TensorView& x) {
@@ -139,6 +157,25 @@ Status hc_combine(CudaBackend& backend, const TensorView& res, const TensorView&
   hc_combine_kernel<<<blocks_for(count), kThreads, 0, backend.stream()>>>(
       static_cast<float*>(res.data()), static_cast<const float*>(block.data()),
       static_cast<const float*>(inject.data()), res.shape()[1], res.shape()[2], count);
+  COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
+  return Status::ok();
+}
+
+Status hc_combine_norm(CudaBackend& backend, const TensorView& res, const TensorView& block,
+                       const TensorView& inject, const TensorView& xn, const TensorView& weight,
+                       float eps, const TensorView& xn_q8) {
+  const std::int64_t rows = res.shape()[0] * res.shape()[1];
+  const std::int64_t dim = res.shape()[2];
+  if (rows == 0 || dim == 0) {
+    return Status::ok();
+  }
+  COOKILLM_RETURN_IF_ERROR(check_grid_x(rows));
+  hc_combine_norm_kernel<<<static_cast<unsigned>(rows), rms_norm_threads(dim), 0,
+                           backend.stream()>>>(
+      static_cast<float*>(res.data()), static_cast<const float*>(block.data()),
+      static_cast<const float*>(inject.data()), static_cast<float*>(xn.data()),
+      xn_q8.rank() != 0 ? static_cast<block_q8_1*>(xn_q8.data()) : nullptr,
+      static_cast<const float*>(weight.data()), weight.shape()[0] == 1, res.shape()[1], dim, eps);
   COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
   return Status::ok();
 }

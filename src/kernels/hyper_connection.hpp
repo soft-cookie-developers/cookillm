@@ -55,4 +55,17 @@ Status hc_mix(Backend& backend, const TensorView& out, const TensorView& xn, con
 Status hc_combine(Backend& backend, const TensorView& res, const TensorView& block,
                   const TensorView& inject);
 
+// hc_combine(res, block, inject) and then rms_norm_f32(xn, res, weight, eps, xn_q8) in one pass:
+// the residual update after a block and the norm the next mixer starts with. The results equal
+// those two calls.
+//
+//   res, xn  F32 [n, hc, dim], contiguous
+//   block    F32 [n, dim], contiguous
+//   inject   F32 [n, hc], contiguous
+//   weight   F32 [1 or hc, dim]
+//   xn_q8    U8 [n, hc * dim / 32 * 36], or an empty view, as rms_norm_f32 takes it
+Status hc_combine_norm(Backend& backend, const TensorView& res, const TensorView& block,
+                       const TensorView& inject, const TensorView& xn, const TensorView& weight,
+                       float eps, const TensorView& xn_q8 = TensorView());
+
 } // namespace cookillm

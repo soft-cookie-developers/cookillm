@@ -19,5 +19,8 @@ Status hc_mix(CudaBackend& backend, const TensorView& out, const TensorView& xn,
 
 Status hc_combine(CudaBackend& backend, const TensorView& res, const TensorView& block,
                   const TensorView& inject);
+Status hc_combine_norm(CudaBackend& backend, const TensorView& res, const TensorView& block,
+                       const TensorView& inject, const TensorView& xn, const TensorView& weight,
+                       float eps, const TensorView& xn_q8);
 
 } // namespace cookillm::cuda

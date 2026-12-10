@@ -315,6 +315,30 @@ TEST_F(Qwen4KernelsGpu, KernelsThatQuantizeTheirOutputMatchQuantizeQ81) {
   expect_quantized_output(mixed_q8, mixed, n, dim);
 }
 
+// The residual update fused with the next norm gives the bits of the two kernels it replaces.
+TEST_F(Qwen4KernelsGpu, CombineNormEqualsCombineThenNorm) {
+  const std::int64_t n = 2, hc = 4, dim = 2048;
+  Buffer res = random({n, hc, dim}, 80);
+  Buffer res_apart = make(DType::kF32, Dims({n, hc, dim}), host_values<float>(res));
+  Buffer block = random({n, dim}, 81);
+  Buffer inject = random({n, hc}, 82, 2.0f);
+  Buffer weight = random({hc, dim}, 83);
+  Buffer xn = zeros({n, hc, dim});
+  Buffer xn_apart = zeros({n, hc, dim});
+  Buffer q8 = q8_for(n, hc * dim);
+  Buffer q8_apart = q8_for(n, hc * dim);
+  ASSERT_TRUE(hc_combine_norm(gpu_, device(res), device(block), device(inject), device(xn),
+                              device(weight), 1.0e-6f, device(q8))
+                  .is_ok());
+  ASSERT_TRUE(hc_combine(gpu_, device(res_apart), device(block), device(inject)).is_ok());
+  ASSERT_TRUE(rms_norm_f32(gpu_, device(xn_apart), device(res_apart), device(weight), 1.0e-6f,
+                           device(q8_apart))
+                  .is_ok());
+  EXPECT_EQ(device_values<float>(res), device_values<float>(res_apart));
+  EXPECT_EQ(device_values<float>(xn), device_values<float>(xn_apart));
+  EXPECT_EQ(device_values<std::uint8_t>(q8), device_values<std::uint8_t>(q8_apart));
+}
+
 TEST_F(Qwen4KernelsGpu, MoeRoutingAndCombine) {
   const std::int64_t n = 3, experts = 256, k = 8, dim = 2048;
   std::mt19937 rng(19);
