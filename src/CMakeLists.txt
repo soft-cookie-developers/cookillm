@@ -104,6 +104,7 @@ target_link_libraries(cookillm_model
 add_library(cookillm_runtime STATIC
   runtime/sequences.cpp
   runtime/sampler.cpp
+  runtime/logprobs.cpp
   runtime/generator.cpp)
 target_link_libraries(cookillm_runtime
   PUBLIC cookillm_model

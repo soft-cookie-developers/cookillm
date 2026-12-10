@@ -1,5 +1,7 @@
 #include "options.hpp"
 
+#include "../common/token_ids.hpp"
+
 #include <charconv>
 #include <limits>
 #include <string_view>
@@ -21,24 +23,11 @@ template <typename T> Result<T> parse_number(std::string_view flag, std::string_
   return value;
 }
 
-Result<std::vector<std::int32_t>> parse_ids(std::string_view flag, std::string_view text) {
-  std::vector<std::int32_t> ids;
-  while (!text.empty()) {
-    const std::size_t comma = text.find(',');
-    const std::string_view item = text.substr(0, comma);
-    std::int32_t id = 0;
-    COOKILLM_ASSIGN_OR_RETURN(id, parse_number<std::int32_t>(flag, item));
-    if (id < 0) {
-      return bad(flag, item);
-    }
-    ids.push_back(id);
-    if (comma == std::string_view::npos) {
-      break;
-    }
-    text.remove_prefix(comma + 1);
-  }
-  if (ids.empty()) {
-    return bad(flag, text);
+// The ids, or the error naming the flag they came with.
+Result<std::vector<std::int32_t>> with_flag(std::string_view flag,
+                                            Result<std::vector<std::int32_t>> ids) {
+  if (!ids.is_ok()) {
+    return Status(ids.status().code(), std::string(flag) + ": " + ids.status().message());
   }
   return ids;
 }
@@ -46,11 +35,13 @@ Result<std::vector<std::int32_t>> parse_ids(std::string_view flag, std::string_v
 } // namespace
 
 const char* usage() {
-  return "usage: cookillm-generate [options] --prompt-ids <id,id,...> <model_dir>\n"
+  return "usage: cookillm-generate [options] (--prompt-ids <id,id,...> | --prompt-file <path>)\n"
+         "                         <model_dir>\n"
          "\n"
          "Feeds the prompt one token at a time, then prints the new token ids on one line.\n"
          "Timings go to stderr.\n"
          "\n"
+         "  --prompt-file <path> the prompt ids in a file, separated by commas or whitespace\n"
          "  --max-new <n>        new tokens at most (default 32)\n"
          "  --temperature <t>    0 is greedy (default 0)\n"
          "  --top-p <p>          in (0, 1] (default 1)\n"
@@ -64,15 +55,19 @@ Result<Options> parse_options(int argc, const char* const* argv) {
   bool has_prompt = false;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
-    const bool takes_value = arg == "--prompt-ids" || arg == "--max-new" ||
-                             arg == "--temperature" || arg == "--top-p" || arg == "--seed" ||
-                             arg == "--device";
+    const bool takes_value = arg == "--prompt-ids" || arg == "--prompt-file" ||
+                             arg == "--max-new" || arg == "--temperature" || arg == "--top-p" ||
+                             arg == "--seed" || arg == "--device";
     if (takes_value && i + 1 >= argc) {
       return Status(StatusCode::kInvalidArgument, std::string(arg) + ": needs a value");
     }
     const std::string_view value = takes_value ? std::string_view(argv[++i]) : std::string_view();
     if (arg == "--prompt-ids") {
-      COOKILLM_ASSIGN_OR_RETURN(options.prompt_ids, parse_ids(arg, value));
+      COOKILLM_ASSIGN_OR_RETURN(options.prompt_ids, with_flag(arg, apps::parse_token_ids(value)));
+      has_prompt = true;
+    } else if (arg == "--prompt-file") {
+      COOKILLM_ASSIGN_OR_RETURN(options.prompt_ids,
+                                with_flag(arg, apps::read_token_ids(std::string(value))));
       has_prompt = true;
     } else if (arg == "--max-new") {
       COOKILLM_ASSIGN_OR_RETURN(options.max_new_tokens, parse_number<int>(arg, value));
@@ -86,13 +81,11 @@ Result<Options> parse_options(int argc, const char* const* argv) {
     } else if (arg == "--seed") {
       COOKILLM_ASSIGN_OR_RETURN(options.sampling.seed, parse_number<std::uint64_t>(arg, value));
     } else if (arg == "--device") {
-      if (value == "cuda") {
-        options.device = DeviceChoice::kCuda;
-      } else if (value == "host") {
-        options.device = DeviceChoice::kHost;
-      } else {
+      Result<apps::DeviceChoice> device = apps::parse_device(value);
+      if (!device.is_ok()) {
         return bad(arg, value);
       }
+      options.device = device.value();
     } else if (arg == "--ignore-eos") {
       options.ignore_eos = true;
     } else if (arg.starts_with("-") || !options.model_dir.empty()) {
@@ -102,7 +95,8 @@ Result<Options> parse_options(int argc, const char* const* argv) {
     }
   }
   if (options.model_dir.empty() || !has_prompt) {
-    return Status(StatusCode::kInvalidArgument, "a model directory and --prompt-ids are required");
+    return Status(StatusCode::kInvalidArgument,
+                  "a model directory and --prompt-ids or --prompt-file are required");
   }
   return options;
 }

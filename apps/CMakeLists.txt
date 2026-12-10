@@ -4,8 +4,20 @@ if(COOKILLM_ENABLE_CUDA)
   target_link_libraries(cookillm-inspect PRIVATE cookillm_core_cuda)
 endif()
 
-add_executable(cookillm-generate generate/main.cpp generate/options.cpp)
-target_link_libraries(cookillm-generate PRIVATE cookillm_runtime cookillm_warnings)
+# What the model-running apps share: choosing a backend, loading a model directory, reading ids.
+add_library(cookillm_app_common STATIC
+  common/device.cpp
+  common/token_ids.cpp
+  common/loaded_model.cpp)
+target_link_libraries(cookillm_app_common
+  PUBLIC cookillm_runtime
+  PRIVATE cookillm_warnings)
 if(COOKILLM_ENABLE_CUDA)
-  target_link_libraries(cookillm-generate PRIVATE cookillm_core_cuda)
+  target_link_libraries(cookillm_app_common PUBLIC cookillm_core_cuda)
 endif()
+
+add_executable(cookillm-generate generate/main.cpp generate/options.cpp)
+target_link_libraries(cookillm-generate PRIVATE cookillm_app_common cookillm_warnings)
+
+add_executable(cookillm-score score/main.cpp score/options.cpp)
+target_link_libraries(cookillm-score PRIVATE cookillm_app_common cookillm_warnings)
