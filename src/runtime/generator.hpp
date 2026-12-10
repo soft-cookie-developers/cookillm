@@ -8,7 +8,7 @@
 #include "core/device_arena.hpp"
 #include "core/status.hpp"
 #include "model/model.hpp"
-#include "runtime/sampler.hpp"
+#include "runtime/generation.hpp"
 #include "runtime/sequences.hpp"
 
 #include <cstdint>
@@ -23,23 +23,6 @@ struct GeneratorLimits {
   int max_seqs = 1;      // sequences at once, each with its own DeltaNet state
   int max_tokens = 4096; // tokens per sequence, prompt included
   int block_size = 16;   // tokens per attention cache block
-};
-
-struct GenerateOptions {
-  int max_new_tokens = 64;
-  SamplingParams sampling;
-  // Generation ends after producing one of these; it is kept in the output.
-  std::vector<std::int32_t> stop_ids;
-  // Called with each new token as soon as it is chosen.
-  std::function<void(std::int32_t)> on_token;
-};
-
-struct Generation {
-  std::vector<std::int32_t> tokens; // the new tokens
-  bool stopped = false;             // ended on a stop id rather than the token limit
-  double prompt_seconds = 0.0;      // feeding the prompt, up to its last logits
-  double decode_seconds = 0.0;      // every step after that
-  int decode_steps = 0;
 };
 
 class Generator {

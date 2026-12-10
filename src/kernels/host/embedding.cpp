@@ -37,4 +37,20 @@ void embed_int8(const TensorView& out, const TensorView& ids, const TensorView& 
   }
 }
 
+void embed_bf16_f32(const TensorView& out, const TensorView& ids, const TensorView& table) {
+  const std::int64_t tokens = ids.shape()[0];
+  const std::int64_t vocab = table.shape()[0];
+  const std::int64_t hidden = table.shape()[1];
+  const auto* id = static_cast<const std::int32_t*>(ids.data());
+  const auto* rows = static_cast<const std::uint16_t*>(table.data());
+  auto* y = static_cast<float*>(out.data());
+  for (std::int64_t t = 0; t < tokens; ++t) {
+    const std::int64_t row = id[t];
+    for (std::int64_t j = 0; j < hidden; ++j) {
+      y[t * hidden + j] = row < 0 || row >= vocab ? std::numeric_limits<float>::quiet_NaN()
+                                                  : bf16_bits_to_float(rows[row * hidden + j]);
+    }
+  }
+}
+
 } // namespace cookillm::host

@@ -1,0 +1,416 @@
+// The float32 kernels of the Qwen4 decode path on the GPU against the host kernels, which
+// tests/kernels/qwen4_kernels_test.cpp checks against direct statements of ggml's computation.
+// Inputs are random at Qwen4's own shapes. Results that involve no sum (copies, the f16 cache
+// writes, the expert choice) must be equal; sums run in another order on the GPU and transcendental
+// functions differ by an ulp or two, so the rest must agree to a few float32 ulps of the largest
+// magnitude per tensor. Stateful kernels run several steps on two slots, so the carried state is
+// compared too. Built only with COOKILLM_GPU_TESTS and labelled "gpu".
+
+#include "core/cuda_backend.hpp"
+#include "core/device_arena.hpp"
+#include "core/half.hpp"
+#include "core/host_backend.hpp"
+#include "kernels/attention_f16kv.hpp"
+#include "kernels/embedding.hpp"
+#include "kernels/f32_activation.hpp"
+#include "kernels/f32_linear.hpp"
+#include "kernels/f32_norm.hpp"
+#include "kernels/f32_rope.hpp"
+#include "kernels/gated_delta_f32.hpp"
+#include "kernels/hyper_connection.hpp"
+#include "kernels/moe_routing.hpp"
+#include "kernels/ngram_embedding.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <random>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+namespace cookillm {
+namespace {
+
+// The same tensor on both sides: a host copy the host kernels use and a device copy.
+struct Buffer {
+  std::vector<std::byte> host;
+  void* device = nullptr;
+  DType dtype = DType::kF32;
+  Dims shape;
+};
+
+class Qwen4KernelsGpu : public ::testing::Test {
+protected:
+  template <typename T> Buffer make(DType dtype, Dims shape, const std::vector<T>& values) {
+    Buffer b;
+    b.dtype = dtype;
+    b.shape = shape;
+    b.host.resize(values.size() * sizeof(T));
+    std::memcpy(b.host.data(), values.data(), b.host.size());
+    b.device = arena_.allocate(b.host.size()).value();
+    EXPECT_TRUE(gpu_.copy_to_device(b.device, b.host.data(), b.host.size()).is_ok());
+    EXPECT_TRUE(gpu_.synchronize().is_ok());
+    return b;
+  }
+
+  Buffer random(Dims shape, std::uint32_t seed, float scale = 1.0f) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> normal(0.0f, scale);
+    std::vector<float> values(static_cast<std::size_t>(shape.product()));
+    for (float& v : values) {
+      v = normal(rng);
+    }
+    return make(DType::kF32, shape, values);
+  }
+
+  Buffer zeros(Dims shape) {
+    return make(DType::kF32, shape, std::vector<float>(static_cast<std::size_t>(shape.product())));
+  }
+
+  Buffer ints(std::vector<std::int32_t> values) {
+    const auto n = static_cast<std::int64_t>(values.size());
+    return make(DType::kI32, Dims({n}), values);
+  }
+
+  TensorView host(Buffer& b) {
+    return TensorView::contiguous(b.host.data(), b.dtype, b.shape, Device::kHost).value();
+  }
+
+  TensorView device(Buffer& b) {
+    return TensorView::contiguous(b.device, b.dtype, b.shape, Device::kCuda).value();
+  }
+
+  // Strided views of `b` on both sides, `offset` elements in.
+  TensorView host_strided(Buffer& b, std::int64_t offset, Dims shape, Dims strides) {
+    return TensorView::strided(b.host.data() + offset * 4, b.dtype, shape, strides, Device::kHost)
+        .value();
+  }
+  TensorView device_strided(Buffer& b, std::int64_t offset, Dims shape, Dims strides) {
+    return TensorView::strided(static_cast<std::byte*>(b.device) + offset * 4, b.dtype, shape,
+                               strides, Device::kCuda)
+        .value();
+  }
+
+  template <typename T> std::vector<T> host_values(const Buffer& b) {
+    std::vector<T> values(b.host.size() / sizeof(T));
+    std::memcpy(values.data(), b.host.data(), b.host.size());
+    return values;
+  }
+
+  template <typename T> std::vector<T> device_values(const Buffer& b) {
+    std::vector<T> values(b.host.size() / sizeof(T));
+    EXPECT_TRUE(gpu_.copy_to_host(values.data(), b.device, b.host.size()).is_ok());
+    EXPECT_TRUE(gpu_.synchronize().is_ok());
+    return values;
+  }
+
+  // The GPU's floats within `ulps` float32 ulps of the host's largest magnitude.
+  void expect_close(const Buffer& b, float ulps = 64.0f) {
+    const std::vector<float> want = host_values<float>(b);
+    const std::vector<float> got = device_values<float>(b);
+    float scale = 0.0f;
+    for (const float w : want) {
+      ASSERT_FALSE(std::isnan(w));
+      scale = std::max(scale, std::abs(w));
+    }
+    const float tolerance = ulps * std::numeric_limits<float>::epsilon() * scale;
+    for (std::size_t i = 0; i < want.size(); ++i) {
+      ASSERT_NEAR(got[i], want[i], tolerance) << "at " << i << " of " << want.size();
+    }
+  }
+
+  template <typename T> void expect_equal(const Buffer& b) {
+    EXPECT_EQ(device_values<T>(b), host_values<T>(b));
+  }
+
+  HostBackend cpu_;
+  CudaBackend gpu_ = CudaBackend::create().value();
+  DeviceArena arena_ = DeviceArena::create(gpu_.allocator(), std::size_t{512} << 20).value();
+};
+
+TEST_F(Qwen4KernelsGpu, F32LinearOverBf16AndF32Weights) {
+  const std::int64_t n = 2, rows = 260, cols = 2048;
+  Buffer in = random({n, cols}, 1);
+  std::mt19937 rng(2);
+  std::normal_distribution<float> normal(0.0f, 0.05f);
+  std::vector<std::uint16_t> bits(static_cast<std::size_t>(rows * cols));
+  for (std::uint16_t& b : bits) {
+    b = float_to_bf16_bits(normal(rng));
+  }
+  Buffer bf16 = make(DType::kBF16, {rows, cols}, bits);
+  Buffer f32 = random({rows, cols}, 3, 0.05f);
+  for (Buffer* weight : {&bf16, &f32}) {
+    Buffer out = zeros({n, rows});
+    ASSERT_TRUE(f32_linear(cpu_, host(out), host(in), host(*weight)).is_ok());
+    ASSERT_TRUE(f32_linear(gpu_, device(out), device(in), device(*weight)).is_ok());
+    expect_close(out);
+  }
+}
+
+TEST_F(Qwen4KernelsGpu, RmsNormsOnWholeAndStridedRows) {
+  // The hyper-connection norm: four streams, one weight each.
+  Buffer streams = random({2, 4, 2048}, 4, 3.0f);
+  Buffer weight = random({4, 2048}, 5);
+  Buffer out = zeros({2, 4, 2048});
+  ASSERT_TRUE(rms_norm_f32(cpu_, host(out), host(streams), host(weight), 1e-6f).is_ok());
+  ASSERT_TRUE(rms_norm_f32(gpu_, device(out), device(streams), device(weight), 1e-6f).is_ok());
+  expect_close(out);
+
+  // The attention query norm: heads of 256 every 512 values of the q and gate projection.
+  Buffer qg = random({2, 8192}, 6);
+  Buffer head_weight = random({1, 256}, 7);
+  Buffer q = zeros({2, 16, 256});
+  ASSERT_TRUE(rms_norm_f32(cpu_, host(q), host_strided(qg, 0, {2, 16, 256}, {8192, 512, 1}),
+                           host(head_weight), 1e-6f)
+                  .is_ok());
+  ASSERT_TRUE(rms_norm_f32(gpu_, device(q), device_strided(qg, 0, {2, 16, 256}, {8192, 512, 1}),
+                           device(head_weight), 1e-6f)
+                  .is_ok());
+  expect_close(q);
+
+  // The DeltaNet output norm, gated by z from the far end of the projection.
+  Buffer core = random({2, 32, 128}, 8);
+  Buffer qkvz = random({2, 12288}, 9);
+  Buffer norm = random({128}, 10);
+  Buffer gated = zeros({2, 32, 128});
+  ASSERT_TRUE(rms_norm_sigmoid_gated_f32(cpu_, host(gated), host(core),
+                                         host_strided(qkvz, 8192, {2, 32, 128}, {12288, 128, 1}),
+                                         host(norm), 1e-6f)
+                  .is_ok());
+  ASSERT_TRUE(rms_norm_sigmoid_gated_f32(gpu_, device(gated), device(core),
+                                         device_strided(qkvz, 8192, {2, 32, 128}, {12288, 128, 1}),
+                                         device(norm), 1e-6f)
+                  .is_ok());
+  expect_close(gated);
+}
+
+TEST_F(Qwen4KernelsGpu, Activations) {
+  Buffer gate = random({16, 512}, 11, 3.0f);
+  Buffer up = random({16, 512}, 12);
+  Buffer out = zeros({16, 512});
+  ASSERT_TRUE(swiglu_f32(cpu_, host(out), host(gate), host(up)).is_ok());
+  ASSERT_TRUE(swiglu_f32(gpu_, device(out), device(gate), device(up)).is_ok());
+  expect_close(out, 4.0f);
+
+  Buffer x = random({2, 16, 256}, 13);
+  Buffer qg = random({2, 8192}, 14, 3.0f);
+  Buffer gated = zeros({2, 16, 256});
+  ASSERT_TRUE(sigmoid_mul_f32(cpu_, host(gated), host(x),
+                              host_strided(qg, 256, {2, 16, 256}, {8192, 512, 1}))
+                  .is_ok());
+  ASSERT_TRUE(sigmoid_mul_f32(gpu_, device(gated), device(x),
+                              device_strided(qg, 256, {2, 16, 256}, {8192, 512, 1}))
+                  .is_ok());
+  expect_close(gated, 4.0f);
+}
+
+TEST_F(Qwen4KernelsGpu, HyperConnectionSteps) {
+  const std::int64_t n = 2, hc = 4, dim = 2048, low_rank = 256;
+  Buffer x = random({n, dim}, 15);
+  Buffer res = zeros({n, hc, dim});
+  ASSERT_TRUE(hc_expand(cpu_, host(res), host(x)).is_ok());
+  ASSERT_TRUE(hc_expand(gpu_, device(res), device(x)).is_ok());
+  expect_equal<float>(res);
+
+  Buffer proj = random({n, low_rank + hc}, 16, 4.0f);
+  Buffer lo = zeros({n, low_rank});
+  Buffer inject = zeros({n, hc});
+  ASSERT_TRUE(hc_low_rank(cpu_, host(lo), host(inject), host(proj), hc).is_ok());
+  ASSERT_TRUE(hc_low_rank(gpu_, device(lo), device(inject), device(proj), hc).is_ok());
+  expect_close(lo, 4.0f);
+  expect_close(inject, 1.0f);
+
+  Buffer gate = random({n, hc, dim}, 17, 2.0f);
+  Buffer mixed = zeros({n, dim});
+  ASSERT_TRUE(hc_mix(cpu_, host(mixed), host(res), host(gate)).is_ok());
+  ASSERT_TRUE(hc_mix(gpu_, device(mixed), device(res), device(gate)).is_ok());
+  expect_close(mixed, 8.0f);
+
+  Buffer block = random({n, dim}, 18);
+  ASSERT_TRUE(hc_combine(cpu_, host(res), host(block), host(inject)).is_ok());
+  ASSERT_TRUE(hc_combine(gpu_, device(res), device(block), device(inject)).is_ok());
+  expect_close(res, 4.0f);
+}
+
+TEST_F(Qwen4KernelsGpu, MoeRoutingAndCombine) {
+  const std::int64_t n = 3, experts = 256, k = 8, dim = 2048;
+  std::mt19937 rng(19);
+  std::normal_distribution<float> normal(0.0f, 2.0f);
+  std::vector<float> logits(static_cast<std::size_t>(n * experts));
+  for (float& v : logits) {
+    v = normal(rng);
+  }
+  // Ties inside the top 8 of row 1, and a row of equal logits.
+  logits[experts + 10] = logits[experts + 200] = 9.0f;
+  std::fill(logits.begin() + 2 * experts, logits.end(), 0.5f);
+  Buffer l = make(DType::kF32, {n, experts}, logits);
+  Buffer ids = make(DType::kI32, {n, k}, std::vector<std::int32_t>(n * k, -1));
+  Buffer weights = zeros({n, k});
+  ASSERT_TRUE(moe_route(cpu_, host(ids), host(weights), host(l)).is_ok());
+  ASSERT_TRUE(moe_route(gpu_, device(ids), device(weights), device(l)).is_ok());
+  expect_equal<std::int32_t>(ids);
+  expect_close(weights, 4.0f);
+
+  Buffer outs = random({n, k, dim}, 20);
+  Buffer shared = random({n, dim}, 21);
+  Buffer shared_logit = random({n, 1}, 22);
+  Buffer out = zeros({n, dim});
+  ASSERT_TRUE(
+      moe_combine(cpu_, host(out), host(outs), host(weights), host(shared), host(shared_logit))
+          .is_ok());
+  ASSERT_TRUE(moe_combine(gpu_, device(out), device(outs), device(weights), device(shared),
+                          device(shared_logit))
+                  .is_ok());
+  expect_close(out, 8.0f);
+}
+
+TEST_F(Qwen4KernelsGpu, DeltaNetConvolutionAndStateOverSteps) {
+  const std::int64_t key_heads = 16, value_heads = 32, d = 128, width = 4;
+  const std::int64_t channels = 2 * key_heads * d + value_heads * d;
+  Buffer conv_weight = random({channels, width}, 23, 0.5f);
+  Buffer dt_bias = random({value_heads}, 24);
+  Buffer a = random({value_heads}, 25);
+  Buffer conv_state = random({3, channels, width - 1}, 26);
+  Buffer state = random({3, value_heads, d, d}, 27, 0.1f);
+  // Two sequences in slots 2 and 0; slot 1 is not named and must not change.
+  Buffer slots = ints({2, 0});
+  for (std::uint32_t step = 0; step < 3; ++step) {
+    Buffer qkvz = random({2, channels + value_heads * d}, 30 + step);
+    const Dims in_shape({2, channels});
+    const Dims in_strides({channels + value_heads * d, 1});
+    Buffer convolved = zeros({2, channels});
+    ASSERT_TRUE(conv1d_silu_f32(cpu_, host(convolved), host_strided(qkvz, 0, in_shape, in_strides),
+                                host(conv_state), host(conv_weight), host(slots))
+                    .is_ok());
+    ASSERT_TRUE(conv1d_silu_f32(gpu_, device(convolved),
+                                device_strided(qkvz, 0, in_shape, in_strides), device(conv_state),
+                                device(conv_weight), device(slots))
+                    .is_ok());
+    expect_close(convolved, 16.0f);
+    expect_equal<float>(conv_state);
+
+    // Both sides step from the host's convolution, so the comparison below is of this step alone.
+    ASSERT_TRUE(gpu_.copy_to_device(convolved.device, convolved.host.data(), convolved.host.size())
+                    .is_ok());
+    Buffer beta_alpha = random({2, 2 * value_heads}, 40 + step, 2.0f);
+    Buffer out = zeros({2, value_heads, d});
+    ASSERT_TRUE(gated_delta_step_f32(cpu_, host(out), host(convolved), host(beta_alpha),
+                                     host(dt_bias), host(a), host(state), host(slots), key_heads,
+                                     1e-6f)
+                    .is_ok());
+    ASSERT_TRUE(gated_delta_step_f32(gpu_, device(out), device(convolved), device(beta_alpha),
+                                     device(dt_bias), device(a), device(state), device(slots),
+                                     key_heads, 1e-6f)
+                    .is_ok());
+    expect_close(out, 64.0f);
+    expect_close(state, 64.0f);
+    // Carry the host state forward on both sides, so steps do not compound the rounding.
+    ASSERT_TRUE(gpu_.copy_to_device(state.device, state.host.data(), state.host.size()).is_ok());
+  }
+}
+
+TEST_F(Qwen4KernelsGpu, NeoxRopeAtNearAndFarPositions) {
+  Buffer x = random({2, 16, 256}, 50);
+  Buffer positions = ints({5, 2000});
+  ASSERT_TRUE(rope_neox_f32(cpu_, host(x), host(positions), 64, 1.0e7f).is_ok());
+  ASSERT_TRUE(rope_neox_f32(gpu_, device(x), device(positions), 64, 1.0e7f).is_ok());
+  expect_close(x, 64.0f);
+}
+
+TEST_F(Qwen4KernelsGpu, AttentionOverTwoSlotsOfDifferentLengths) {
+  const std::int64_t slots_count = 2, capacity = 48, heads = 16, kv_heads = 2, d = 256;
+  const Dims cache_shape({slots_count, capacity, kv_heads, d});
+  const std::vector<std::uint16_t> empty(static_cast<std::size_t>(cache_shape.product()), 0);
+  Buffer k_cache = make(DType::kF16, cache_shape, empty);
+  Buffer v_cache = make(DType::kF16, cache_shape, empty);
+  Buffer slots = ints({1, 0});
+  // Slot 1 runs 40 steps; slot 0 starts 7 steps later.
+  for (std::int32_t step = 0; step < 40; ++step) {
+    const std::int32_t second = std::max(0, step - 7);
+    Buffer positions = ints({step, second});
+    Buffer k = random({2, kv_heads, d}, 100 + step, 2.0f);
+    Buffer v = random({2, kv_heads, d}, 200 + step);
+    ASSERT_TRUE(write_kv_f16(cpu_, host(k_cache), host(v_cache), host(k), host(v), host(slots),
+                             host(positions))
+                    .is_ok());
+    ASSERT_TRUE(write_kv_f16(gpu_, device(k_cache), device(v_cache), device(k), device(v),
+                             device(slots), device(positions))
+                    .is_ok());
+    if (step % 13 != 12) {
+      continue;
+    }
+    expect_equal<std::uint16_t>(k_cache);
+    expect_equal<std::uint16_t>(v_cache);
+    Buffer q = random({2, heads, d}, 300 + step, 2.0f);
+    Buffer out = zeros({2, heads, d});
+    ASSERT_TRUE(attention_decode_f16kv(cpu_, host(out), host(q), host(k_cache), host(v_cache),
+                                       host(slots), host(positions), 1.0f / 16.0f)
+                    .is_ok());
+    ASSERT_TRUE(attention_decode_f16kv(gpu_, device(out), device(q), device(k_cache),
+                                       device(v_cache), device(slots), device(positions),
+                                       1.0f / 16.0f)
+                    .is_ok());
+    expect_close(out, 64.0f);
+  }
+}
+
+TEST_F(Qwen4KernelsGpu, NgramGateAndDilatedConvolutionOverSteps) {
+  const std::int64_t hc = 4, dim = 2048, channels = hc * dim, width = 4, dilation = 3;
+  Buffer key = random({2, hc, dim}, 60);
+  Buffer query = random({2, hc, dim}, 61);
+  Buffer value = random({2, dim}, 62);
+  Buffer gated = zeros({2, hc, dim});
+  ASSERT_TRUE(ngram_gate(cpu_, host(gated), host(key), host(query), host(value)).is_ok());
+  ASSERT_TRUE(ngram_gate(gpu_, device(gated), device(key), device(query), device(value)).is_ok());
+  expect_close(gated, 16.0f);
+
+  Buffer weight = random({channels, width}, 63);
+  Buffer state = random({3, channels, (width - 1) * dilation}, 64);
+  Buffer slots = ints({0, 2});
+  Buffer streams = random({2, channels}, 65);
+  for (std::uint32_t step = 0; step < 12; ++step) {
+    Buffer g = random({2, channels}, 70 + step);
+    Buffer in = random({2, channels}, 90 + step);
+    ASSERT_TRUE(ngram_conv_add(cpu_, host(streams), host(g), host(in), host(state), host(weight),
+                               dilation, host(slots))
+                    .is_ok());
+    ASSERT_TRUE(ngram_conv_add(gpu_, device(streams), device(g), device(in), device(state),
+                               device(weight), dilation, device(slots))
+                    .is_ok());
+    expect_equal<float>(state);
+    expect_close(streams, 16.0f);
+    ASSERT_TRUE(
+        gpu_.copy_to_device(streams.device, streams.host.data(), streams.host.size()).is_ok());
+  }
+}
+
+TEST_F(Qwen4KernelsGpu, Bf16EmbeddingWithAnIdOutsideTheTable) {
+  const std::int64_t vocab = 1000, dim = 2048;
+  std::mt19937 rng(80);
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  std::vector<std::uint16_t> bits(static_cast<std::size_t>(vocab * dim));
+  for (std::uint16_t& b : bits) {
+    b = float_to_bf16_bits(normal(rng));
+  }
+  Buffer table = make(DType::kBF16, {vocab, dim}, bits);
+  Buffer ids = ints({999, 0, 1000, 17});
+  Buffer out = zeros({4, dim});
+  ASSERT_TRUE(embed_bf16_f32(cpu_, host(out), host(ids), host(table)).is_ok());
+  ASSERT_TRUE(embed_bf16_f32(gpu_, device(out), device(ids), device(table)).is_ok());
+  const std::vector<float> want = host_values<float>(out);
+  const std::vector<float> got = device_values<float>(out);
+  for (std::size_t i = 0; i < want.size(); ++i) {
+    if (std::isnan(want[i])) {
+      ASSERT_TRUE(std::isnan(got[i])) << i;
+    } else {
+      ASSERT_EQ(got[i], want[i]) << i;
+    }
+  }
+}
+
+} // namespace
+} // namespace cookillm

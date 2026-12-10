@@ -1,0 +1,178 @@
+#include "model/qwen4/linear.hpp"
+
+#include "core/half.hpp"
+#include "kernels/f32_linear.hpp"
+#include "kernels/ggml_matvec.hpp"
+
+#include <cstddef>
+#include <cstring>
+#include <span>
+#include <vector>
+
+namespace cookillm::qwen4 {
+namespace {
+
+Status invalid(const std::string& what) {
+  return Status(StatusCode::kInvalidArgument, "qwen4 weights: " + what);
+}
+
+Result<GgufCheckpointTensor> find(const GgufCheckpoint& checkpoint, const std::string& name) {
+  const GgufCheckpointTensor tensor = checkpoint.find(name);
+  if (tensor.info == nullptr) {
+    return Status(StatusCode::kNotFound, "qwen4 weights: checkpoint has no tensor " + name);
+  }
+  return tensor;
+}
+
+// Copies `bytes` into memory from `arena`.
+Result<void*> upload(Backend& backend, DeviceArena& arena, std::span<const std::byte> bytes) {
+  void* destination = nullptr;
+  COOKILLM_ASSIGN_OR_RETURN(destination, arena.allocate(bytes.size()));
+  COOKILLM_RETURN_IF_ERROR(backend.copy_to_device(destination, bytes.data(), bytes.size()));
+  return destination;
+}
+
+std::string dims_string(const std::vector<std::uint64_t>& dims) {
+  std::string s = "[";
+  for (std::size_t i = 0; i < dims.size(); ++i) {
+    s += (i ? "," : "") + std::to_string(dims[i]);
+  }
+  return s + "]";
+}
+
+} // namespace
+
+Result<Matrix> load_matrix(Backend& backend, DeviceArena& arena, const GgufCheckpoint& checkpoint,
+                           const std::string& name, std::int64_t rows, std::int64_t cols) {
+  GgufCheckpointTensor tensor;
+  COOKILLM_ASSIGN_OR_RETURN(tensor, find(checkpoint, name));
+  const GgufTensorInfo& info = *tensor.info;
+  Matrix m;
+  m.type = info.type;
+  m.cols = static_cast<std::int64_t>(info.dims.at(0));
+  m.rows = info.dims.size() > 1 ? static_cast<std::int64_t>(info.dims[1]) : 1;
+  if (info.dims.size() > 2 || (rows >= 0 && m.rows != rows) || m.cols != cols) {
+    return invalid(name + " has shape " + dims_string(info.dims) + ", expected [" +
+                   std::to_string(cols) + "," + std::to_string(rows) + "]");
+  }
+  if (m.quantized() && !ggml_matvec_supports(m.type)) {
+    return invalid(name + " is " + std::string(ggml_type_name(m.type)) +
+                   ", which the products do not run");
+  }
+  void* data = nullptr;
+  COOKILLM_ASSIGN_OR_RETURN(data, upload(backend, arena, tensor.shard->data(info)));
+  if (m.quantized()) {
+    const auto row_bytes = static_cast<std::int64_t>(info.nbytes) / m.rows;
+    COOKILLM_ASSIGN_OR_RETURN(
+        m.data,
+        TensorView::contiguous(data, DType::kU8, Dims({m.rows, row_bytes}), backend.device()));
+  } else {
+    const DType dtype = m.type == GgmlType::kBF16 ? DType::kBF16 : DType::kF32;
+    COOKILLM_ASSIGN_OR_RETURN(
+        m.data, TensorView::contiguous(data, dtype, Dims({m.rows, m.cols}), backend.device()));
+  }
+  return m;
+}
+
+Result<ExpertMatrices> load_experts(Backend& backend, DeviceArena& arena,
+                                    const GgufCheckpoint& checkpoint, const std::string& name,
+                                    std::int64_t experts, std::int64_t rows, std::int64_t cols) {
+  GgufCheckpointTensor tensor;
+  COOKILLM_ASSIGN_OR_RETURN(tensor, find(checkpoint, name));
+  const GgufTensorInfo& info = *tensor.info;
+  if (info.dims != std::vector<std::uint64_t>{static_cast<std::uint64_t>(cols),
+                                              static_cast<std::uint64_t>(rows),
+                                              static_cast<std::uint64_t>(experts)}) {
+    return invalid(name + " has shape " + dims_string(info.dims));
+  }
+  if (!ggml_matvec_supports(info.type)) {
+    return invalid(name + " is " + std::string(ggml_type_name(info.type)) +
+                   ", which the expert products do not run");
+  }
+  ExpertMatrices e;
+  e.type = info.type;
+  e.experts = experts;
+  e.rows = rows;
+  e.cols = cols;
+  void* data = nullptr;
+  COOKILLM_ASSIGN_OR_RETURN(data, upload(backend, arena, tensor.shard->data(info)));
+  const auto row_bytes = static_cast<std::int64_t>(info.nbytes) / (experts * rows);
+  COOKILLM_ASSIGN_OR_RETURN(
+      e.data,
+      TensorView::contiguous(data, DType::kU8, Dims({experts, rows, row_bytes}), backend.device()));
+  return e;
+}
+
+Result<TensorView> load_f32(Backend& backend, DeviceArena& arena, const GgufCheckpoint& checkpoint,
+                            const std::string& name, const Dims& shape) {
+  GgufCheckpointTensor tensor;
+  COOKILLM_ASSIGN_OR_RETURN(tensor, find(checkpoint, name));
+  const GgufTensorInfo& info = *tensor.info;
+  if (static_cast<std::int64_t>(info.elements()) != shape.product()) {
+    return invalid(name + " has shape " + dims_string(info.dims) + ", expected " +
+                   std::to_string(shape.product()) + " values");
+  }
+  const std::span<const std::byte> bytes = tensor.shard->data(info);
+  void* data = nullptr;
+  if (info.type == GgmlType::kF32) {
+    COOKILLM_ASSIGN_OR_RETURN(data, upload(backend, arena, bytes));
+  } else if (info.type == GgmlType::kBF16) {
+    std::vector<float> widened(static_cast<std::size_t>(shape.product()));
+    for (std::size_t i = 0; i < widened.size(); ++i) {
+      std::uint16_t bits = 0;
+      std::memcpy(&bits, bytes.data() + 2 * i, 2);
+      widened[i] = bf16_bits_to_float(bits);
+    }
+    COOKILLM_ASSIGN_OR_RETURN(
+        data, upload(backend, arena, std::as_bytes(std::span<const float>(widened))));
+    // The copy reads `widened` until the backend is done with it.
+    COOKILLM_RETURN_IF_ERROR(backend.synchronize());
+  } else {
+    return invalid(name + " is " + std::string(ggml_type_name(info.type)) +
+                   ", expected F32 or BF16");
+  }
+  return TensorView::contiguous(data, DType::kF32, shape, backend.device());
+}
+
+Result<TensorView> allocate(Backend& backend, DeviceArena& arena, DType dtype, const Dims& shape) {
+  void* data = nullptr;
+  COOKILLM_ASSIGN_OR_RETURN(
+      data, arena.allocate(static_cast<std::size_t>(shape.product()) * dtype_size(dtype)));
+  return TensorView::contiguous(data, dtype, shape, backend.device());
+}
+
+Result<TensorView> quantize(Backend& backend, DeviceArena& scratch, const TensorView& in) {
+  const std::int64_t n = in.shape()[0];
+  const std::int64_t cols = in.shape()[1];
+  TensorView q8;
+  COOKILLM_ASSIGN_OR_RETURN(
+      q8, allocate(backend, scratch, DType::kU8, Dims({n, cols / 32 * kQ8_1BlockBytes})));
+  COOKILLM_RETURN_IF_ERROR(quantize_q8_1(backend, q8, in));
+  return q8;
+}
+
+Status linear(Backend& backend, DeviceArena& scratch, const TensorView& out, const TensorView& in,
+              const Matrix& matrix, const TensorView& q8) {
+  if (!matrix.quantized()) {
+    return f32_linear(backend, out, in, matrix.data);
+  }
+  if (q8.rank() != 0) {
+    return ggml_matvec(backend, out, matrix.data, matrix.type, q8);
+  }
+  const DeviceArena::Mark before = scratch.mark();
+  Result<TensorView> made = quantize(backend, scratch, in);
+  Status status = made.status();
+  if (status.is_ok()) {
+    status = ggml_matvec(backend, out, matrix.data, matrix.type, made.value());
+  }
+  // Work on the backend runs in order: the next user of this memory runs after the product.
+  COOKILLM_RETURN_IF_ERROR(scratch.release_to(before));
+  return status;
+}
+
+Status expert_linear(Backend& backend, const TensorView& out, const TensorView& q8,
+                     const TensorView& ids, const ExpertMatrices& experts) {
+  return ggml_matvec_experts(backend, out, experts.data, experts.type, q8, ids);
+}
+
+} // namespace cookillm::qwen4

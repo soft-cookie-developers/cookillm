@@ -1,6 +1,6 @@
 #pragma once
 
-// Token embedding lookup from a table quantized to int8.
+// Token embedding lookups: from a table quantized to int8, and from a BF16 table.
 
 #include "core/backend.hpp"
 #include "core/status.hpp"
@@ -22,5 +22,16 @@ namespace cookillm {
 // a positive multiple of 4.
 Status embed_int8(Backend& backend, const TensorView& out, const TensorView& ids,
                   const TensorView& table, const TensorView& scales, int group_size);
+
+// out[t] = row ids[t] of a BF16 table, widened to float32, as ggml_get_rows reads a BF16 token
+// embedding.
+//
+//   table  BF16 [vocab, hidden], contiguous
+//   ids    I32 [tokens]
+//   out    F32 [tokens, hidden], contiguous
+//
+// A row for an id outside [0, vocab) is all NaN.
+Status embed_bf16_f32(Backend& backend, const TensorView& out, const TensorView& ids,
+                      const TensorView& table);
 
 } // namespace cookillm

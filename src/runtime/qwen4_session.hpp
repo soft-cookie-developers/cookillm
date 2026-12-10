@@ -1,0 +1,71 @@
+#pragma once
+
+// Running a loaded Qwen4 model over sequences: each holds a cache slot, its position and the tokens
+// it has taken, which the n-gram block hashes. A prompt is fed as one decode step per token.
+
+#include "core/backend.hpp"
+#include "core/device_arena.hpp"
+#include "core/status.hpp"
+#include "model/qwen4/model.hpp"
+#include "runtime/generation.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+namespace cookillm {
+
+struct Qwen4Limits {
+  int max_seqs = 1;      // sequences at once, each with its own cache slot
+  int max_tokens = 2048; // tokens per sequence, prompt included
+};
+
+class Qwen4Session {
+public:
+  // The cache and working memory for `limits`, on `backend`. The model must outlive the session.
+  static Result<Qwen4Session> create(Backend& backend, const qwen4::Model& model,
+                                     const Qwen4Limits& limits);
+
+  // Bytes of device memory create() takes for `limits`.
+  static std::size_t memory_bytes(const qwen4::Model& model, const Qwen4Limits& limits);
+
+  // Starts an empty sequence in a cleared slot and returns its id.
+  Result<int> add_sequence();
+  Status remove_sequence(int seq);
+
+  // One decode step: each of `seqs` appends the matching token of `ids`. Returns the float32
+  // logits, [seqs.size(), vocab], row i for seqs[i]. A sequence may appear once per step.
+  Result<std::vector<float>> step(std::span<const int> seqs, std::span<const std::int32_t> ids);
+
+  // Feeds `prompt` to a new sequence one token per step, then samples up to max_new_tokens.
+  // The sequence is removed before returning.
+  Result<Generation> generate(std::span<const std::int32_t> prompt,
+                              const GenerateOptions& options) {
+    return generate_in(*this, prompt, options);
+  }
+
+private:
+  struct Sequence {
+    bool active = false;
+    std::vector<std::int32_t> tokens;
+  };
+
+  Qwen4Session(Backend& backend, const qwen4::Model& model, const Qwen4Limits& limits,
+               DeviceArena cache_arena, DeviceArena scratch, qwen4::Cache cache)
+      : backend_(&backend), model_(&model), limits_(limits), cache_arena_(std::move(cache_arena)),
+        scratch_(std::move(scratch)), cache_(std::move(cache)),
+        sequences_(static_cast<std::size_t>(limits.max_seqs)) {}
+
+  Status check(int seq) const;
+
+  Backend* backend_;
+  const qwen4::Model* model_;
+  Qwen4Limits limits_;
+  DeviceArena cache_arena_;
+  DeviceArena scratch_;
+  qwen4::Cache cache_;
+  std::vector<Sequence> sequences_;
+};
+
+} // namespace cookillm

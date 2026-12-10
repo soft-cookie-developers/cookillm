@@ -60,6 +60,15 @@ add_library(cookillm_kernels STATIC
   kernels/dense_linear.cpp
   kernels/gated_delta.cpp
   kernels/int8_linear.cpp
+  kernels/f32_linear.cpp
+  kernels/f32_norm.cpp
+  kernels/f32_activation.cpp
+  kernels/f32_rope.cpp
+  kernels/hyper_connection.cpp
+  kernels/moe_routing.cpp
+  kernels/gated_delta_f32.cpp
+  kernels/attention_f16kv.cpp
+  kernels/ngram_embedding.cpp
   kernels/host/dequant_int4.cpp
   kernels/host/ggml_dequant.cpp
   kernels/host/ggml_matvec.cpp
@@ -71,7 +80,16 @@ add_library(cookillm_kernels STATIC
   kernels/host/attention.cpp
   kernels/host/dense_linear.cpp
   kernels/host/gated_delta.cpp
-  kernels/host/int8_linear.cpp)
+  kernels/host/int8_linear.cpp
+  kernels/host/f32_linear.cpp
+  kernels/host/f32_norm.cpp
+  kernels/host/f32_activation.cpp
+  kernels/host/f32_rope.cpp
+  kernels/host/hyper_connection.cpp
+  kernels/host/moe_routing.cpp
+  kernels/host/gated_delta_f32.cpp
+  kernels/host/attention_f16kv.cpp
+  kernels/host/ngram_embedding.cpp)
 target_link_libraries(cookillm_kernels PUBLIC cookillm_core PRIVATE cookillm_ggml cookillm_warnings)
 if(COOKILLM_ENABLE_CUDA)
   target_sources(cookillm_kernels PRIVATE
@@ -87,6 +105,15 @@ if(COOKILLM_ENABLE_CUDA)
     kernels/cuda/dense_linear.cu
     kernels/cuda/gated_delta.cu
     kernels/cuda/int8_linear.cu
+    kernels/cuda/f32_linear.cu
+    kernels/cuda/f32_norm.cu
+    kernels/cuda/f32_activation.cu
+    kernels/cuda/f32_rope.cu
+    kernels/cuda/hyper_connection.cu
+    kernels/cuda/moe_routing.cu
+    kernels/cuda/gated_delta_f32.cu
+    kernels/cuda/attention_f16kv.cu
+    kernels/cuda/ngram_embedding.cu
     kernels/cuda/marlin/marlin_gemm.cu
     kernels/cuda/marlin/marlin_repack.cu
     kernels/cuda/marlin/marlin_kernels_m1.cu
@@ -112,12 +139,28 @@ target_link_libraries(cookillm_model
   PUBLIC cookillm_core cookillm_io cookillm_kernels
   PRIVATE cookillm_warnings)
 
+# Qwen4 (qwen4exp) from a GGUF checkpoint, in float32 activations.
+add_library(cookillm_qwen4 STATIC
+  model/qwen4/config.cpp
+  model/qwen4/linear.cpp
+  model/qwen4/state.cpp
+  model/qwen4/hyper_connection.cpp
+  model/qwen4/deltanet.cpp
+  model/qwen4/attention.cpp
+  model/qwen4/moe.cpp
+  model/qwen4/ngram.cpp
+  model/qwen4/model.cpp)
+target_link_libraries(cookillm_qwen4
+  PUBLIC cookillm_core cookillm_io cookillm_kernels
+  PRIVATE cookillm_warnings)
+
 # Host bookkeeping, sampling and generation over a loaded model.
 add_library(cookillm_runtime STATIC
   runtime/sequences.cpp
   runtime/sampler.cpp
   runtime/logprobs.cpp
-  runtime/generator.cpp)
+  runtime/generator.cpp
+  runtime/qwen4_session.cpp)
 target_link_libraries(cookillm_runtime
-  PUBLIC cookillm_model
+  PUBLIC cookillm_model cookillm_qwen4
   PRIVATE cookillm_warnings)

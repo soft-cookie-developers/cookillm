@@ -1,0 +1,54 @@
+#pragma once
+
+// The elementwise steps of hyper-connections: the residual is kept as `hc` parallel streams of the
+// hidden size, which a mixer collapses into one block input and a combine step widens again.
+// The matrix products between these steps (the low-rank down and up projections) run through the
+// linear kernels.
+//
+// One mixer, for streams x [hc, dim] of one token:
+//
+//   xn      = rms_norm(x[s]) * w_norm[s] per stream                  (rms_norm_f32)
+//   p       = down(xn) / hc               [low_rank (+ hc inject values)]
+//   lo      = silu(p[:low_rank]),  inject = p[low_rank:]             (hc_low_rank)
+//   gate    = up(lo)                      [hc * dim]
+//   mixed   = mean over s of xn[s] * sigmoid(gate[s])                (hc_mix)
+//
+// and after the block: x[s] += block_out * 2 * sigmoid(inject[s])     (hc_combine)
+
+#include "core/backend.hpp"
+#include "core/status.hpp"
+#include "core/tensor_view.hpp"
+
+namespace cookillm {
+
+// The residual streams start as copies of the embedding: res[t][s] = x[t].
+//
+//   x    F32 [n, dim], contiguous
+//   res  F32 [n, hc, dim], contiguous
+Status hc_expand(Backend& backend, const TensorView& res, const TensorView& x);
+
+// lo = silu(proj[:, :low_rank] / hc) and, when `inject` is not empty, inject = proj[:, low_rank:]
+// / hc.
+//
+//   proj    F32 [n, low_rank + inject columns], contiguous
+//   lo      F32 [n, low_rank], contiguous
+//   inject  F32 [n, hc] contiguous, or an empty view (rank 0) for a mixer without one
+Status hc_low_rank(Backend& backend, const TensorView& lo, const TensorView& inject,
+                   const TensorView& proj, int hc);
+
+// out[t] = sum over s of xn[t][s] * sigmoid(gate[t][s]), divided by hc.
+//
+//   xn, gate  F32 [n, hc, dim], contiguous
+//   out       F32 [n, dim], contiguous
+Status hc_mix(Backend& backend, const TensorView& out, const TensorView& xn,
+              const TensorView& gate);
+
+// res[t][s] += block[t] * 2 * sigmoid(inject[t][s]).
+//
+//   res     F32 [n, hc, dim], contiguous
+//   block   F32 [n, dim], contiguous
+//   inject  F32 [n, hc], contiguous
+Status hc_combine(Backend& backend, const TensorView& res, const TensorView& block,
+                  const TensorView& inject);
+
+} // namespace cookillm
