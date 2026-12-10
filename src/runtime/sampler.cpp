@@ -33,7 +33,7 @@ Result<Sampler> Sampler::create(const SamplingParams& params) {
   return Sampler(params);
 }
 
-Result<std::int32_t> Sampler::sample(std::span<const float> logits) {
+Result<std::span<const float>> Sampler::penalize(std::span<const float> logits) {
   if (logits.empty()) {
     return invalid("no logits");
   }
@@ -41,7 +41,7 @@ Result<std::int32_t> Sampler::sample(std::span<const float> logits) {
     return invalid("the logits hold a NaN");
   }
   if (!penalized()) {
-    return choose(logits);
+    return logits;
   }
   penalized_.assign(logits.begin(), logits.end());
   for (const auto& [token, count] : chosen_) {
@@ -49,13 +49,28 @@ Result<std::int32_t> Sampler::sample(std::span<const float> logits) {
     logit -= params_.frequency_penalty * static_cast<float>(count);
     logit -= params_.presence_penalty;
   }
+  return std::span<const float>(penalized_);
+}
+
+Result<std::int32_t> Sampler::sample(std::span<const float> logits) {
+  return sample_with_draft(logits, -1);
+}
+
+Result<std::int32_t> Sampler::sample_with_draft(std::span<const float> logits, std::int32_t draft) {
+  std::span<const float> scored;
+  COOKILLM_ASSIGN_OR_RETURN(scored, penalize(logits));
+  if (draft >= static_cast<std::int32_t>(scored.size())) {
+    return invalid("the draft " + std::to_string(draft) + " is outside the vocabulary");
+  }
   std::int32_t token = 0;
-  COOKILLM_ASSIGN_OR_RETURN(token, choose(penalized_));
-  ++chosen_[token];
+  COOKILLM_ASSIGN_OR_RETURN(token, choose(scored, draft));
+  if (penalized()) {
+    ++chosen_[token];
+  }
   return token;
 }
 
-Result<std::int32_t> Sampler::choose(std::span<const float> logits) {
+Result<std::int32_t> Sampler::choose(std::span<const float> logits, std::int32_t draft) {
   if (greedy()) {
     return static_cast<std::int32_t>(std::max_element(logits.begin(), logits.end()) -
                                      logits.begin());
@@ -108,15 +123,34 @@ Result<std::int32_t> Sampler::choose(std::span<const float> logits) {
   for (std::size_t i = first; i < order_.size(); ++i) {
     kept += probs_[static_cast<std::size_t>(order_[i])];
   }
+  // A draft keeps its place with its probability among the kept tokens; past that, the draw below
+  // leaves it out.
+  double left_out = 0.0;
+  if (draft >= 0) {
+    const auto at =
+        std::find(order_.begin() + static_cast<std::ptrdiff_t>(first), order_.end(), draft);
+    if (at != order_.end()) {
+      const double p = probs_[static_cast<std::size_t>(draft)];
+      if (std::uniform_real_distribution<double>(0.0, kept)(generator_) < p || kept - p <= 0.0) {
+        return draft;
+      }
+      left_out = p;
+    }
+  }
   // Walk from the most probable down, so that rounding in the draw lands on a kept token.
-  double draw = std::uniform_real_distribution<double>(0.0, kept)(generator_);
+  double draw = std::uniform_real_distribution<double>(0.0, kept - left_out)(generator_);
+  std::int32_t last = -1;
   for (std::size_t i = order_.size(); i-- > first;) {
+    if (left_out > 0.0 && order_[i] == draft) {
+      continue;
+    }
+    last = order_[i];
     draw -= probs_[static_cast<std::size_t>(order_[i])];
     if (draw < 0.0) {
       return order_[i];
     }
   }
-  return order_[first];
+  return last;
 }
 
 } // namespace cookillm

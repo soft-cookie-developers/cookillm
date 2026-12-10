@@ -137,6 +137,52 @@ Status MappedFile::will_need(std::span<const std::span<const std::byte>> ranges)
   return Status::ok();
 }
 
+Status MappedFile::release() const {
+  if (data_ == nullptr) {
+    return Status::ok();
+  }
+  if (::madvise(const_cast<std::byte*>(data_), size_, MADV_DONTNEED) != 0) {
+    return errno_status("madvise(MADV_DONTNEED) failed on", path_);
+  }
+  const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return errno_status("cannot open", path_);
+  }
+  FdGuard guard(fd);
+  // posix_fadvise returns the error rather than setting errno.
+  if (const int error = ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); error != 0) {
+    errno = error;
+    return errno_status("posix_fadvise(POSIX_FADV_DONTNEED) failed on", path_);
+  }
+  return Status::ok();
+}
+
+Status MappedFile::warm() const {
+  const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return errno_status("cannot open", path_);
+  }
+  FdGuard guard(fd);
+  if (const int error = ::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL); error != 0) {
+    errno = error;
+    return errno_status("posix_fadvise(POSIX_FADV_SEQUENTIAL) failed on", path_);
+  }
+  std::vector<std::byte> buffer(std::size_t{16} << 20);
+  for (std::size_t done = 0; done < size_;) {
+    const ssize_t got =
+        ::pread(fd, buffer.data(), std::min(buffer.size(), size_ - done), static_cast<off_t>(done));
+    if (got < 0 && errno == EINTR) {
+      continue;
+    }
+    if (got <= 0) {
+      return got < 0 ? errno_status("cannot read", path_)
+                     : Status(StatusCode::kIoError, path_ + " ended early");
+    }
+    done += static_cast<std::size_t>(got);
+  }
+  return Status::ok();
+}
+
 void MappedFile::unmap() {
   if (data_ != nullptr) {
     // munmap only fails for an invalid range, which this class never produces.

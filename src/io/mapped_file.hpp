@@ -40,6 +40,16 @@ public:
   // call each; a page shared by several ranges is asked for once.
   Status will_need(std::span<const std::span<const std::byte>> ranges) const;
 
+  // Drops the file's pages: from this mapping (MADV_DONTNEED) and from the page cache where no
+  // other mapping holds them (POSIX_FADV_DONTNEED). Later reads load them again from the file.
+  // For a file whose bytes have been copied elsewhere, such as weights uploaded to the device.
+  Status release() const;
+
+  // Reads the whole file once, front to back, so that its pages are in the page cache and later
+  // reads through the mapping find them there. The pages are not mapped by this call, nor locked:
+  // the kernel may still evict them under memory pressure.
+  Status warm() const;
+
 private:
   void unmap();
 

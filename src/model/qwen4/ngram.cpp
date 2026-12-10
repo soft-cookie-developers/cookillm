@@ -106,6 +106,11 @@ std::vector<std::int32_t> ngram_rows(std::int32_t token, std::span<const std::in
   return rows;
 }
 
+const MappedFile* ngram_table_file(const GgufCheckpoint& checkpoint) {
+  const GgufCheckpointTensor table = checkpoint.find(kTableName);
+  return table.info == nullptr ? nullptr : &table.shard->mapping();
+}
+
 Status prefetch_ngram_rows(std::span<const std::int32_t> rows, const Ngram& layer,
                            const NgramConfig& config) {
   const auto row_bytes = static_cast<std::size_t>(config.head_dim) * 2;

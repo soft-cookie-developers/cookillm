@@ -143,6 +143,35 @@ TEST(Sampler, DrawsInProportionAfterTemperature) {
   }
 }
 
+TEST(Sampler, GreedyWithADraftTakesTheLargestLogit) {
+  const std::vector<float> logits = {0.1f, 2.0f, 0.5f};
+  Sampler sampler = make(0.0f, 1.0f);
+  EXPECT_EQ(sampler.sample_with_draft(logits, 1).value(), 1);
+  EXPECT_EQ(sampler.sample_with_draft(logits, 2).value(), 1);
+  EXPECT_EQ(sampler.sample_with_draft(logits, -1).value(), 1);
+}
+
+TEST(Sampler, DraftedDrawsKeepTheDistribution) {
+  // Whatever the draft, the token returned is distributed as a plain draw: the draft is kept with
+  // its probability, and a rejected one is drawn from the others in proportion.
+  const std::vector<double> probs = {0.5, 0.3, 0.15, 0.05};
+  constexpr int kDraws = 40000;
+  for (const std::int32_t draft : {0, 2, 3}) {
+    Sampler sampler = make(1.0f, 1.0f, 11 + static_cast<std::uint64_t>(draft));
+    const std::vector<float> logits = logits_of(probs);
+    std::map<std::int32_t, int> seen;
+    for (int i = 0; i < kDraws; ++i) {
+      ++seen[sampler.sample_with_draft(logits, draft).value()];
+    }
+    for (std::size_t t = 0; t < probs.size(); ++t) {
+      const double sd = std::sqrt(probs[t] * (1 - probs[t]) / kDraws);
+      const auto it = seen.find(static_cast<std::int32_t>(t));
+      const double got = it == seen.end() ? 0.0 : static_cast<double>(it->second) / kDraws;
+      EXPECT_NEAR(got, probs[t], 5 * sd) << "draft " << draft << ", token " << t;
+    }
+  }
+}
+
 TEST(Sampler, RepeatsItsDrawsForOneSeed) {
   const std::vector<float> logits = logits_of({0.25, 0.25, 0.25, 0.25});
   Sampler a = make(1.0f, 1.0f, 42);

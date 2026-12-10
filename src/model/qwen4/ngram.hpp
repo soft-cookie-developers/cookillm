@@ -61,6 +61,9 @@ std::size_t ngram_state_bytes(const Config& config, std::int64_t slots);
 std::vector<std::int32_t> ngram_rows(std::int32_t token, std::span<const std::int32_t> history,
                                      const NgramConfig& config);
 
+// The mapped file that holds the checkpoint's n-gram table, or null when it has none.
+const MappedFile* ngram_table_file(const GgufCheckpoint& checkpoint);
+
 // Starts reading the table pages that hold `rows` (ngram_rows of a step's tokens, together), so
 // that ngram_embedding on them finds them in memory: the reads of pages not yet there overlap,
 // instead of each gather waiting on its own.

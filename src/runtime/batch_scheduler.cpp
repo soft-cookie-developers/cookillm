@@ -149,6 +149,63 @@ void BatchScheduler::admit() {
   }
 }
 
+std::optional<FinishReason> BatchScheduler::take(Active& job, std::int32_t token) {
+  if (job.outcome.new_tokens == 0) {
+    job.first_token = now_seconds();
+  }
+  ++job.outcome.new_tokens;
+  job.next = token;
+  const bool go_on = job.job.on_token ? job.job.on_token(token) : true;
+  const bool stop =
+      std::find(job.job.stop_ids.begin(), job.job.stop_ids.end(), token) != job.job.stop_ids.end();
+  if (!go_on || stop) {
+    return FinishReason::kStop;
+  }
+  if (job.outcome.new_tokens >= job.job.max_new_tokens) {
+    return FinishReason::kLength;
+  }
+  return std::nullopt;
+}
+
+Status BatchScheduler::verify(const std::vector<std::size_t>& jobs,
+                              std::vector<std::pair<std::size_t, FinishReason>>& done) {
+  std::vector<int> seqs;
+  std::vector<std::int32_t> next;
+  for (const std::size_t i : jobs) {
+    seqs.push_back(active_[i]->seq);
+    next.push_back(active_[i]->next);
+  }
+  std::vector<std::int32_t> guesses;
+  COOKILLM_ASSIGN_OR_RETURN(guesses, session_->draft(seqs, next));
+  std::vector<float> logits;
+  COOKILLM_ASSIGN_OR_RETURN(logits, session_->verify(seqs, next, guesses));
+  const std::size_t vocab = logits.size() / (2 * jobs.size());
+  const std::span<const float> rows(logits);
+  for (std::size_t j = 0; j < jobs.size(); ++j) {
+    Active& job = *active_[jobs[j]];
+    std::int32_t after = 0;
+    COOKILLM_ASSIGN_OR_RETURN(
+        after, job.sampler.sample_with_draft(rows.subspan(2 * j * vocab, vocab), guesses[j]));
+    const bool kept = after == guesses[j];
+    COOKILLM_RETURN_IF_ERROR(session_->settle(job.seq, kept));
+    ++job.outcome.drafts;
+    std::optional<FinishReason> ended = take(job, after);
+    if (kept) {
+      ++job.outcome.accepted;
+      if (!ended.has_value()) {
+        std::int32_t then = 0;
+        COOKILLM_ASSIGN_OR_RETURN(then,
+                                  job.sampler.sample(rows.subspan((2 * j + 1) * vocab, vocab)));
+        ended = take(job, then);
+      }
+    }
+    if (ended.has_value()) {
+      done.emplace_back(jobs[j], *ended);
+    }
+  }
+  return Status::ok();
+}
+
 Status BatchScheduler::step() {
   // Jobs cancelled since the last step end before it.
   for (std::size_t i = active_.size(); i-- > 0;) {
@@ -159,6 +216,21 @@ Status BatchScheduler::step() {
   if (active_.empty()) {
     return Status::ok();
   }
+  std::vector<std::pair<std::size_t, FinishReason>> done;
+  // Sampling jobs with room take a speculative step of their own.
+  std::vector<std::size_t> speculating;
+  std::vector<bool> handled(active_.size(), false);
+  if (session_->drafts()) {
+    for (std::size_t i = 0; i < active_.size(); ++i) {
+      if (!active_[i]->reading() && session_->can_verify(active_[i]->seq)) {
+        speculating.push_back(i);
+        handled[i] = true;
+      }
+    }
+    if (!speculating.empty()) {
+      COOKILLM_RETURN_IF_ERROR(verify(speculating, done));
+    }
+  }
   const auto budget = static_cast<std::size_t>(session_->max_step_tokens());
   std::vector<int> seqs;
   std::vector<std::int32_t> ids;
@@ -167,7 +239,7 @@ Status BatchScheduler::step() {
   // Sampling jobs first, one token each, so that a long prompt never holds them back.
   for (std::size_t i = 0; i < active_.size(); ++i) {
     const Active& job = *active_[i];
-    if (!job.reading()) {
+    if (!job.reading() && !handled[i]) {
       outputs.push_back(static_cast<int>(seqs.size()));
       output_jobs.push_back(i);
       seqs.push_back(job.seq);
@@ -180,40 +252,28 @@ Status BatchScheduler::step() {
     if (!job.reading()) {
       continue;
     }
-    const std::size_t take = std::min(budget - seqs.size(), job.job.prompt.size() - job.fed);
-    seqs.insert(seqs.end(), take, job.seq);
+    const std::size_t take_count = std::min(budget - seqs.size(), job.job.prompt.size() - job.fed);
+    seqs.insert(seqs.end(), take_count, job.seq);
     ids.insert(ids.end(), job.job.prompt.begin() + static_cast<std::ptrdiff_t>(job.fed),
-               job.job.prompt.begin() + static_cast<std::ptrdiff_t>(job.fed + take));
-    job.fed += take;
+               job.job.prompt.begin() + static_cast<std::ptrdiff_t>(job.fed + take_count));
+    job.fed += take_count;
     if (!job.reading()) {
       outputs.push_back(static_cast<int>(seqs.size()) - 1);
       output_jobs.push_back(i);
     }
   }
-  std::vector<float> logits;
-  COOKILLM_ASSIGN_OR_RETURN(logits, session_->step(seqs, ids, outputs));
-  if (outputs.empty()) {
-    return Status::ok();
-  }
-  const std::size_t vocab = logits.size() / outputs.size();
-  std::vector<std::pair<std::size_t, FinishReason>> done;
-  for (std::size_t row = 0; row < outputs.size(); ++row) {
-    Active& job = *active_[output_jobs[row]];
-    std::int32_t next = 0;
-    COOKILLM_ASSIGN_OR_RETURN(
-        next, job.sampler.sample(std::span<const float>(logits).subspan(row * vocab, vocab)));
-    if (job.outcome.new_tokens == 0) {
-      job.first_token = now_seconds();
-    }
-    ++job.outcome.new_tokens;
-    job.next = next;
-    const bool go_on = job.job.on_token ? job.job.on_token(next) : true;
-    const bool stop =
-        std::find(job.job.stop_ids.begin(), job.job.stop_ids.end(), next) != job.job.stop_ids.end();
-    if (!go_on || stop) {
-      done.emplace_back(output_jobs[row], FinishReason::kStop);
-    } else if (job.outcome.new_tokens >= job.job.max_new_tokens) {
-      done.emplace_back(output_jobs[row], FinishReason::kLength);
+  if (!seqs.empty()) {
+    std::vector<float> logits;
+    COOKILLM_ASSIGN_OR_RETURN(logits, session_->step(seqs, ids, outputs));
+    const std::size_t vocab = outputs.empty() ? 0 : logits.size() / outputs.size();
+    for (std::size_t row = 0; row < outputs.size(); ++row) {
+      Active& job = *active_[output_jobs[row]];
+      std::int32_t next = 0;
+      COOKILLM_ASSIGN_OR_RETURN(
+          next, job.sampler.sample(std::span<const float>(logits).subspan(row * vocab, vocab)));
+      if (const std::optional<FinishReason> ended = take(job, next); ended.has_value()) {
+        done.emplace_back(output_jobs[row], *ended);
+      }
     }
   }
   // From the back, so the indices of the others hold.

@@ -48,6 +48,14 @@ public:
   // kInvalidArgument when the logits hold a NaN or are empty.
   Result<std::int32_t> sample(std::span<const float> logits);
 
+  // sample() for a position where a draft (a speculative guess, model/qwen4/mtp.hpp) proposed
+  // `draft`: the token returned is `draft` exactly when the guess is kept, and its distribution is
+  // sample()'s. Greedy, the largest logit as sample() picks it. Else the standard speculative rule
+  // for a draft that proposes one token outright: `draft` is kept with its probability p under
+  // sample()'s distribution, and otherwise a token is drawn from that distribution without `draft`,
+  // renormalized, which together give every token its probability under sample().
+  Result<std::int32_t> sample_with_draft(std::span<const float> logits, std::int32_t draft);
+
   static constexpr float kGreedyBelow = 1e-5f;
 
 private:
@@ -58,8 +66,10 @@ private:
   bool penalized() const {
     return params_.frequency_penalty != 0.0f || params_.presence_penalty != 0.0f;
   }
-  // `logits` choosing among the tokens, the penalties applied.
-  Result<std::int32_t> choose(std::span<const float> logits);
+  // `logits` choosing among the tokens, the penalties applied; with a draft as sample_with_draft.
+  Result<std::int32_t> choose(std::span<const float> logits, std::int32_t draft = -1);
+  // The penalties applied to `logits`, or `logits` as they are without penalties.
+  Result<std::span<const float>> penalize(std::span<const float> logits);
 
   std::vector<std::int32_t> order_;
   std::vector<double> probs_;
