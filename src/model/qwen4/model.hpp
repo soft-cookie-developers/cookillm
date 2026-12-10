@@ -122,8 +122,8 @@ std::size_t step_input_bytes(const Config& config, std::int64_t n);
 // must stay unchanged until the backend has synchronized.
 Status upload_step(Backend& backend, const HostStep& host, const StepInputs& inputs);
 
-// The bytes of scratch enqueue_step() needs for `n` rows.
-std::size_t scratch_bytes(const Config& config, std::int64_t n);
+// The bytes of scratch enqueue_step() needs for `n` rows over a cache of `capacity` positions.
+std::size_t scratch_bytes(const Config& config, std::int64_t n, std::int64_t capacity);
 
 // Queues writing the step's tokens to `cache` and their logits (F32 [n, vocab]) to `logits`.
 // Intermediate memory comes from `scratch` and is given back before returning; at the same

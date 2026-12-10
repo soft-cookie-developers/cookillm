@@ -13,6 +13,7 @@ Status write_kv_f16(const TensorView& k_cache, const TensorView& v_cache, const 
 
 Status attention_decode_f16kv(const TensorView& out, const TensorView& q, const TensorView& k_cache,
                               const TensorView& v_cache, const TensorView& slots,
-                              const TensorView& positions, float scale);
+                              const TensorView& positions, float scale, const TensorView& selected,
+                              const TensorView& counts);
 
 } // namespace cookillm::host

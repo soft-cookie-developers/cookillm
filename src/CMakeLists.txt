@@ -66,6 +66,7 @@ add_library(cookillm_kernels STATIC
   kernels/f32_rope.cpp
   kernels/hyper_connection.cpp
   kernels/moe_routing.cpp
+  kernels/qsa_indexer.cpp
   kernels/gated_delta_f32.cpp
   kernels/attention_f16kv.cpp
   kernels/ngram_embedding.cpp
@@ -87,6 +88,7 @@ add_library(cookillm_kernels STATIC
   kernels/host/f32_rope.cpp
   kernels/host/hyper_connection.cpp
   kernels/host/moe_routing.cpp
+  kernels/host/qsa_indexer.cpp
   kernels/host/gated_delta_f32.cpp
   kernels/host/attention_f16kv.cpp
   kernels/host/ngram_embedding.cpp)
@@ -111,6 +113,7 @@ if(COOKILLM_ENABLE_CUDA)
     kernels/cuda/f32_rope.cu
     kernels/cuda/hyper_connection.cu
     kernels/cuda/moe_routing.cu
+    kernels/cuda/qsa_indexer.cu
     kernels/cuda/gated_delta_f32.cu
     kernels/cuda/attention_f16kv.cu
     kernels/cuda/ngram_embedding.cu
