@@ -2,7 +2,11 @@
 
 // Generation from a prompt over any session with add_sequence(), remove_sequence(), and step() with
 // and without the rows whose logits to return: the prompt is fed in runs of the session's
-// max_step_tokens(), then tokens are sampled one step at a time.
+// max_step_tokens(), then tokens are sampled one step at a time. A session that drafts (drafts(),
+// draft(), verify(), settle(), can_verify(): Qwen4Session with its multi-token prediction block)
+// takes speculative steps instead while there is room: each checks the next token and a guess at
+// the one after, and gives one or two tokens. Greedy, the tokens are those of plain steps; sampled,
+// they follow the same distribution (Sampler::sample_with_draft).
 
 #include "core/status.hpp"
 #include "runtime/sampler.hpp"
@@ -10,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -33,7 +38,19 @@ struct Generation {
   double prompt_seconds = 0.0;      // feeding the prompt, up to its last logits
   double decode_seconds = 0.0;      // every step after that
   int decode_steps = 0;
+  int drafts = 0;   // speculative steps
+  int accepted = 0; // of them, those whose guess was kept
 };
+
+template <typename Session>
+concept DraftingSession =
+    requires(Session& s, int seq, std::span<const int> seqs, std::span<const std::int32_t> ids) {
+      { s.drafts() } -> std::convertible_to<bool>;
+      s.draft(seqs, ids);
+      s.verify(seqs, ids, ids);
+      s.settle(seq, true);
+      { s.can_verify(seq) } -> std::convertible_to<bool>;
+    };
 
 // Feeds `prompt` to a new sequence of `session` in runs of session.max_step_tokens(), then samples
 // up to max_new_tokens. The sequence is removed before returning.
@@ -71,24 +88,57 @@ Result<Generation> generate_in(Session& session, std::span<const std::int32_t> p
     }
     generation.prompt_seconds = seconds_since(start);
     start = std::chrono::steady_clock::now();
-    while (static_cast<int>(generation.tokens.size()) < options.max_new_tokens) {
-      std::int32_t next = 0;
-      COOKILLM_ASSIGN_OR_RETURN(next, sampler.sample(logits));
-      generation.tokens.push_back(next);
+    // Takes `token`; true when generation ends with it.
+    const auto take = [&](std::int32_t token) {
+      generation.tokens.push_back(token);
       if (options.on_token) {
-        options.on_token(next);
+        options.on_token(token);
       }
-      if (std::find(options.stop_ids.begin(), options.stop_ids.end(), next) !=
+      if (std::find(options.stop_ids.begin(), options.stop_ids.end(), token) !=
           options.stop_ids.end()) {
         generation.stopped = true;
-        break;
+        return true;
       }
-      if (static_cast<int>(generation.tokens.size()) == options.max_new_tokens) {
-        break;
+      return static_cast<int>(generation.tokens.size()) == options.max_new_tokens;
+    };
+    std::int32_t next = 0;
+    COOKILLM_ASSIGN_OR_RETURN(next, sampler.sample(logits));
+    while (!take(next)) {
+      bool drafting = false;
+      if constexpr (DraftingSession<Session>) {
+        drafting = session.drafts() && session.can_verify(seq);
       }
-      COOKILLM_ASSIGN_OR_RETURN(logits,
-                                session.step(seqs, std::span<const std::int32_t>(&next, 1)));
-      ++generation.decode_steps;
+      if (!drafting) {
+        COOKILLM_ASSIGN_OR_RETURN(logits,
+                                  session.step(seqs, std::span<const std::int32_t>(&next, 1)));
+        ++generation.decode_steps;
+        COOKILLM_ASSIGN_OR_RETURN(next, sampler.sample(logits));
+        continue;
+      }
+      if constexpr (DraftingSession<Session>) {
+        const std::array<std::int32_t, 1> nexts = {next};
+        std::vector<std::int32_t> guesses;
+        COOKILLM_ASSIGN_OR_RETURN(guesses, session.draft(seqs, nexts));
+        COOKILLM_ASSIGN_OR_RETURN(logits, session.verify(seqs, nexts, guesses));
+        ++generation.decode_steps;
+        ++generation.drafts;
+        const std::size_t vocab = logits.size() / 2;
+        const std::span<const float> rows(logits);
+        std::int32_t after = 0;
+        COOKILLM_ASSIGN_OR_RETURN(after,
+                                  sampler.sample_with_draft(rows.first(vocab), guesses.front()));
+        const bool kept = after == guesses.front();
+        COOKILLM_RETURN_IF_ERROR(session.settle(seq, kept));
+        if (!kept) {
+          next = after;
+          continue;
+        }
+        ++generation.accepted;
+        if (take(after)) {
+          break;
+        }
+        COOKILLM_ASSIGN_OR_RETURN(next, sampler.sample(rows.subspan(vocab, vocab)));
+      }
     }
     generation.decode_seconds = seconds_since(start);
     return Status::ok();

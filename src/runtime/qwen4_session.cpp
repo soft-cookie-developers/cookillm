@@ -34,13 +34,26 @@ Result<TensorView> first_rows(const TensorView& view, std::int64_t n) {
   return TensorView::contiguous(view.data(), view.dtype(), shape, view.device());
 }
 
+// The fewest tokens a step for `limits` may hold: a token of every sequence, two with drafts.
+int least_step_tokens(const Qwen4Limits& limits) {
+  return limits.mtp ? 2 * limits.max_seqs : limits.max_seqs;
+}
+
+// The trunk's scratch, or the block's where that is more: the two run one after the other.
+std::size_t session_scratch_bytes(const Backend& backend, const qwen4::Model& model,
+                                  const Qwen4Limits& limits) {
+  const std::size_t trunk =
+      qwen4::scratch_bytes(backend, model, limits.max_step_tokens, limits.max_tokens);
+  return limits.mtp ? std::max(trunk, Qwen4Drafts::scratch_bytes(backend, model, limits)) : trunk;
+}
+
 } // namespace
 
 std::size_t Qwen4Session::memory_bytes(const Backend& backend, const qwen4::Model& model,
                                        const Qwen4Limits& limits) {
   return qwen4::cache_bytes(model.config, limits.max_seqs, limits.max_tokens, limits.kv) +
-         qwen4::scratch_bytes(backend, model, limits.max_step_tokens, limits.max_tokens) +
-         io_bytes(model, limits);
+         session_scratch_bytes(backend, model, limits) + io_bytes(model, limits) +
+         (limits.mtp ? Qwen4Drafts::memory_bytes(model, limits) : 0);
 }
 
 Result<int> Qwen4Session::fitting_step_tokens(const Backend& backend, const qwen4::Model& model,
@@ -50,11 +63,11 @@ Result<int> Qwen4Session::fitting_step_tokens(const Backend& backend, const qwen
         limits.max_step_tokens = step;
         return memory_bytes(backend, model, limits);
       },
-      budget, limits.max_seqs, std::max(limits.max_seqs, limits.max_tokens));
+      budget, least_step_tokens(limits), std::max(least_step_tokens(limits), limits.max_tokens));
 }
 
 Result<Qwen4Session> Qwen4Session::create(Backend& backend, const qwen4::Model& model,
-                                          const Qwen4Limits& limits) {
+                                          const Qwen4Limits& limits, const qwen4::Mtp* mtp) {
   if (limits.max_seqs <= 0 || limits.max_tokens <= 0 || limits.max_step_tokens <= 0) {
     return invalid("limits must all be positive");
   }
@@ -84,14 +97,20 @@ Result<Qwen4Session> Qwen4Session::create(Backend& backend, const qwen4::Model& 
                             TensorView::contiguous(logits_data, DType::kF32,
                                                    Dims({limits.max_step_tokens, model.vocab()}),
                                                    backend.device()));
-  Result<DeviceArena> scratch = DeviceArena::create(
-      backend.allocator(),
-      qwen4::scratch_bytes(backend, model, limits.max_step_tokens, limits.max_tokens));
+  Result<DeviceArena> scratch =
+      DeviceArena::create(backend.allocator(), session_scratch_bytes(backend, model, limits));
   COOKILLM_RETURN_IF_ERROR(scratch.status());
+  std::optional<Qwen4Drafts> drafts;
+  if (limits.mtp) {
+    if (mtp == nullptr) {
+      return invalid("speculative steps need the multi-token prediction block");
+    }
+    COOKILLM_ASSIGN_OR_RETURN(drafts, Qwen4Drafts::create(backend, model, *mtp, limits));
+  }
   COOKILLM_RETURN_IF_ERROR(backend.synchronize());
   return Qwen4Session(backend, model, limits, std::move(cache_arena).value(),
                       std::move(io_arena).value(), std::move(scratch).value(), std::move(cache),
-                      inputs, logits);
+                      inputs, logits, std::move(drafts));
 }
 
 Result<qwen4::StepInputs> Qwen4Session::inputs_for(std::int64_t n, std::int64_t k) const {
@@ -148,6 +167,9 @@ Result<int> Qwen4Session::add_sequence() {
     Sequence& sequence = sequences_[static_cast<std::size_t>(seq)];
     if (!sequence.active) {
       COOKILLM_RETURN_IF_ERROR(qwen4::clear_slot(*backend_, cache_, seq));
+      if (drafts_.has_value()) {
+        COOKILLM_RETURN_IF_ERROR(drafts_->clear(seq));
+      }
       sequence.active = true;
       sequence.tokens.clear();
       return seq;
@@ -158,6 +180,8 @@ Result<int> Qwen4Session::add_sequence() {
 
 Status Qwen4Session::remove_sequence(int seq) {
   COOKILLM_RETURN_IF_ERROR(check(seq));
+  // A sequence that ends after verify() needs no settling.
+  std::erase_if(unsettled_, [seq](const Unsettled& u) { return u.seq == seq; });
   sequences_[static_cast<std::size_t>(seq)] = Sequence{};
   return Status::ok();
 }
@@ -174,6 +198,98 @@ Result<std::vector<float>> Qwen4Session::step(std::span<const int> seqs,
 Result<std::vector<float>> Qwen4Session::step(std::span<const int> seqs,
                                               std::span<const std::int32_t> ids,
                                               std::span<const int> outputs) {
+  return run_step(seqs, ids, outputs, false);
+}
+
+Status Qwen4Session::check_settled() const {
+  if (!unsettled_.empty()) {
+    return invalid("sequence " + std::to_string(unsettled_.front().seq) +
+                   " is not settled after its check step");
+  }
+  return Status::ok();
+}
+
+bool Qwen4Session::can_verify(int seq) const {
+  return check(seq).is_ok() &&
+         static_cast<int>(sequences_[static_cast<std::size_t>(seq)].tokens.size()) + 2 <=
+             limits_.max_tokens;
+}
+
+Result<std::vector<std::int32_t>> Qwen4Session::draft(std::span<const int> seqs,
+                                                      std::span<const std::int32_t> next) {
+  if (!drafts_.has_value()) {
+    return invalid("speculative steps need limits.mtp");
+  }
+  if (seqs.size() != next.size() || seqs.empty()) {
+    return invalid("a draft takes one or more sequences, each with its next token");
+  }
+  COOKILLM_RETURN_IF_ERROR(check_settled());
+  std::vector<std::int32_t> positions;
+  for (std::size_t i = 0; i < seqs.size(); ++i) {
+    COOKILLM_RETURN_IF_ERROR(check(seqs[i]));
+    if (std::count(seqs.begin(), seqs.end(), seqs[i]) > 1) {
+      return invalid("sequence " + std::to_string(seqs[i]) + " is drafted twice in one step");
+    }
+    positions.push_back(
+        static_cast<std::int32_t>(sequences_[static_cast<std::size_t>(seqs[i])].tokens.size()));
+  }
+  COOKILLM_RETURN_IF_ERROR(finish_pending());
+  return drafts_->draft(scratch_, seqs, next, positions);
+}
+
+Result<std::vector<float>> Qwen4Session::verify(std::span<const int> seqs,
+                                                std::span<const std::int32_t> next,
+                                                std::span<const std::int32_t> guess) {
+  if (!drafts_.has_value()) {
+    return invalid("speculative steps need limits.mtp");
+  }
+  if (seqs.size() != next.size() || seqs.size() != guess.size() || seqs.empty()) {
+    return invalid("a check step takes one or more sequences, each with two tokens");
+  }
+  std::vector<int> rows_seqs;
+  std::vector<std::int32_t> ids;
+  std::vector<int> outputs;
+  for (std::size_t i = 0; i < seqs.size(); ++i) {
+    if (!can_verify(seqs[i])) {
+      return invalid("sequence " + std::to_string(seqs[i]) + " has no room for two tokens");
+    }
+    rows_seqs.insert(rows_seqs.end(), 2, seqs[i]);
+    ids.push_back(next[i]);
+    ids.push_back(guess[i]);
+    outputs.push_back(static_cast<int>(2 * i));
+    outputs.push_back(static_cast<int>(2 * i + 1));
+  }
+  std::vector<float> logits;
+  COOKILLM_ASSIGN_OR_RETURN(logits, run_step(rows_seqs, ids, outputs, true));
+  for (std::size_t i = 0; i < seqs.size(); ++i) {
+    unsettled_.push_back({seqs[i], static_cast<std::int64_t>(2 * i), next[i], guess[i]});
+  }
+  return logits;
+}
+
+Status Qwen4Session::settle(int seq, bool kept) {
+  const auto found = std::find_if(unsettled_.begin(), unsettled_.end(),
+                                  [seq](const Unsettled& u) { return u.seq == seq; });
+  if (found == unsettled_.end()) {
+    return invalid("sequence " + std::to_string(seq) + " has no check step to settle");
+  }
+  const Unsettled u = *found;
+  unsettled_.erase(found);
+  std::vector<std::int32_t>& tokens = sequences_[static_cast<std::size_t>(seq)].tokens;
+  const auto guess_position = static_cast<std::int32_t>(tokens.size()) + 1;
+  tokens.push_back(u.next);
+  if (kept) {
+    tokens.push_back(u.guess);
+  } else {
+    COOKILLM_RETURN_IF_ERROR(qwen4::restore_row(*backend_, cache_, drafts_->history(), seq, u.row));
+  }
+  return drafts_->settle(seq, u.row, kept, u.guess, guess_position);
+}
+
+Result<std::vector<float>> Qwen4Session::run_step(std::span<const int> seqs,
+                                                  std::span<const std::int32_t> ids,
+                                                  std::span<const int> outputs, bool checking) {
+  COOKILLM_RETURN_IF_ERROR(check_settled());
   if (seqs.size() != ids.size() || seqs.empty()) {
     return invalid("a step takes one or more tokens, each with its sequence");
   }
@@ -244,14 +360,26 @@ Result<std::vector<float>> Qwen4Session::step(std::span<const int> seqs,
   COOKILLM_ASSIGN_OR_RETURN(inputs, inputs_for(n, k));
   TensorView out;
   COOKILLM_ASSIGN_OR_RETURN(out, logits_for(k));
+  TensorView streams;
+  if (drafts_.has_value()) {
+    COOKILLM_ASSIGN_OR_RETURN(streams, drafts_->streams(n));
+  }
+  const qwen4::StateHistory* history = checking ? &drafts_->history() : nullptr;
   const auto enqueue = [&]() -> Status {
-    return qwen4::enqueue_step(*backend_, scratch_, out, inputs, host.long_runs, *model_, cache_);
+    return qwen4::enqueue_step(*backend_, scratch_, out, inputs, host.long_runs, *model_, cache_,
+                               streams, history);
   };
   std::vector<float> logits(static_cast<std::size_t>(k * model_->vocab()));
   const Status status = [&]() -> Status {
     COOKILLM_RETURN_IF_ERROR(qwen4::upload_step(*backend_, host, inputs));
     // The step before is done (finish_pending above), so a recording can be forgotten here.
-    COOKILLM_RETURN_IF_ERROR(recordings_.run(*backend_, {{n, k}, host.long_runs}, enqueue));
+    COOKILLM_RETURN_IF_ERROR(
+        recordings_.run(*backend_, {{n, k, checking}, host.long_runs}, enqueue));
+    // The block follows the trunk over a plain step's rows; a check step's go through draft()
+    // and settle().
+    if (drafts_.has_value() && !checking) {
+      COOKILLM_RETURN_IF_ERROR(drafts_->follow(scratch_, host.tokens, host.slots, host.positions));
+    }
     if (logits.empty()) {
       return Status::ok();
     }
@@ -267,8 +395,10 @@ Result<std::vector<float>> Qwen4Session::step(std::span<const int> seqs,
     COOKILLM_RETURN_IF_ERROR(status);
     COOKILLM_RETURN_IF_ERROR(device_failure(index, synced));
   }
-  for (std::size_t i = 0; i < seqs.size(); ++i) {
-    sequences_[static_cast<std::size_t>(seqs[i])].tokens.push_back(ids[i]);
+  if (!checking) {
+    for (std::size_t i = 0; i < seqs.size(); ++i) {
+      sequences_[static_cast<std::size_t>(seqs[i])].tokens.push_back(ids[i]);
+    }
   }
   return logits;
 }

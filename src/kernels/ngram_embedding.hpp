@@ -39,8 +39,12 @@ Status ngram_gate(Backend& backend, const TensorView& gated, const TensorView& k
 //   state    F32 [slots, channels, (width - 1) * dilation]
 //   weight   F32 [channels, width]
 //   slots    I32 [n]
+//   after    F32 [n, channels, (width - 1) * dilation] contiguous, or an empty view: when given,
+//            row t's slot history just after row t is also written to after[t], so that a step
+//            whose later rows are dropped can take its state back to any row
 Status ngram_conv_add(Backend& backend, const TensorView& streams, const TensorView& gated,
                       const TensorView& in, const TensorView& state, const TensorView& weight,
-                      std::int64_t dilation, const TensorView& slots);
+                      std::int64_t dilation, const TensorView& slots,
+                      const TensorView& after = TensorView());
 
 } // namespace cookillm

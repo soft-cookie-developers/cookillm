@@ -39,6 +39,10 @@ public:
     std::memset(dst, 0, bytes);
     return Status::ok();
   }
+  Status copy_on_device(void* dst, const void* src, std::size_t bytes) override {
+    std::memcpy(dst, src, bytes);
+    return Status::ok();
+  }
 
 private:
   HostBackendOptions options_;

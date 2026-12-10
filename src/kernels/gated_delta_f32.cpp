@@ -27,10 +27,22 @@ Status check_slots(const Backend& backend, const TensorView& slots, std::int64_t
   return check_shape(slots, Dims({n}), kernel, "slots");
 }
 
+// An empty history, or a contiguous F32 one of `shape`.
+Status check_history(const Backend& backend, const TensorView& history, const Dims& shape,
+                     const char* kernel) {
+  if (history.rank() == 0) {
+    return Status::ok();
+  }
+  COOKILLM_RETURN_IF_ERROR(
+      check_tensor(backend, history, kernel, "history", DType::kF32, shape.rank()));
+  return check_shape(history, shape, kernel, "history");
+}
+
 } // namespace
 
 Status conv1d_silu_f32(Backend& backend, const TensorView& out, const TensorView& in,
-                       const TensorView& state, const TensorView& weight, const TensorView& slots) {
+                       const TensorView& state, const TensorView& weight, const TensorView& slots,
+                       const TensorView& history) {
   constexpr const char* kName = "conv1d_silu_f32";
   COOKILLM_RETURN_IF_ERROR(check_strided_rows(backend, in, kName, "in", DType::kF32, 2));
   COOKILLM_RETURN_IF_ERROR(check_tensor(backend, out, kName, "out", DType::kF32, 2));
@@ -47,12 +59,14 @@ Status conv1d_silu_f32(Backend& backend, const TensorView& out, const TensorView
   COOKILLM_RETURN_IF_ERROR(
       check_shape(state, Dims({state.shape()[0], channels, width - 1}), kName, "state"));
   COOKILLM_RETURN_IF_ERROR(check_slots(backend, slots, n, kName));
+  COOKILLM_RETURN_IF_ERROR(check_history(backend, history, Dims({n, channels, width - 1}), kName));
   switch (backend.device()) {
   case Device::kHost:
-    return host::conv1d_silu_f32(out, in, state, weight, slots);
+    return host::conv1d_silu_f32(out, in, state, weight, slots, history);
   case Device::kCuda:
 #if COOKILLM_WITH_CUDA
-    return cuda::conv1d_silu_f32(static_cast<CudaBackend&>(backend), out, in, state, weight, slots);
+    return cuda::conv1d_silu_f32(static_cast<CudaBackend&>(backend), out, in, state, weight, slots,
+                                 history);
 #else
     break;
 #endif
@@ -65,7 +79,7 @@ Status conv1d_silu_f32(Backend& backend, const TensorView& out, const TensorView
 Status gated_delta_step_f32(Backend& backend, const TensorView& out, const TensorView& conv,
                             const TensorView& beta_alpha, const TensorView& dt_bias,
                             const TensorView& a, const TensorView& state, const TensorView& slots,
-                            std::int64_t key_heads, float eps) {
+                            std::int64_t key_heads, float eps, const TensorView& history) {
   constexpr const char* kName = "gated_delta_step_f32";
   COOKILLM_RETURN_IF_ERROR(check_tensor(backend, out, kName, "out", DType::kF32, 3));
   COOKILLM_RETURN_IF_ERROR(check_tensor(backend, conv, kName, "conv", DType::kF32, 2));
@@ -96,14 +110,16 @@ Status gated_delta_step_f32(Backend& backend, const TensorView& out, const Tenso
   COOKILLM_RETURN_IF_ERROR(
       check_shape(state, Dims({state.shape()[0], value_heads, dim, dim}), kName, "state"));
   COOKILLM_RETURN_IF_ERROR(check_slots(backend, slots, n, kName));
+  COOKILLM_RETURN_IF_ERROR(
+      check_history(backend, history, Dims({n, value_heads, dim, dim}), kName));
   switch (backend.device()) {
   case Device::kHost:
     return host::gated_delta_step_f32(out, conv, beta_alpha, dt_bias, a, state, slots, key_heads,
-                                      eps);
+                                      eps, history);
   case Device::kCuda:
 #if COOKILLM_WITH_CUDA
     return cuda::gated_delta_step_f32(static_cast<CudaBackend&>(backend), out, conv, beta_alpha,
-                                      dt_bias, a, state, slots, key_heads, eps);
+                                      dt_bias, a, state, slots, key_heads, eps, history);
 #else
     break;
 #endif

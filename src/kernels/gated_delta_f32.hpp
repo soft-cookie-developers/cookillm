@@ -24,8 +24,12 @@ namespace cookillm {
 //   weight  F32 [channels, width]
 //   slots   I32 [n], each below the state's slot count
 //   out     F32 [n, channels], contiguous
+//   history F32 [n, channels, width - 1] contiguous, or an empty view: when given, row t's slot
+//           state just after row t is also written to history[t], so that a step whose later
+//           rows are dropped (a rejected speculative draft) can take its state back to any row
 Status conv1d_silu_f32(Backend& backend, const TensorView& out, const TensorView& in,
-                       const TensorView& state, const TensorView& weight, const TensorView& slots);
+                       const TensorView& state, const TensorView& weight, const TensorView& slots,
+                       const TensorView& history = TensorView());
 
 // One step of the gated delta rule. The convolved row holds q (key_heads x dk), then k (key_heads
 // x dk), then v (value_heads x dv); value head h reads key head h % key_heads, as ggml broadcasts.
@@ -43,12 +47,15 @@ Status conv1d_silu_f32(Backend& backend, const TensorView& out, const TensorView
 //   state       F32 [slots, value_heads, dv, dk]
 //   slots       I32 [n]
 //   out         F32 [n, value_heads, dv], contiguous
+//   history     F32 [n, value_heads, dv, dk] contiguous, or an empty view: when given, row t's
+//               slot state just after row t, as for conv1d_silu_f32
 //
 // dk equals dv and is at most kMaxDeltaHeadDim.
 inline constexpr std::int64_t kMaxDeltaHeadDim = 256;
 Status gated_delta_step_f32(Backend& backend, const TensorView& out, const TensorView& conv,
                             const TensorView& beta_alpha, const TensorView& dt_bias,
                             const TensorView& a, const TensorView& state, const TensorView& slots,
-                            std::int64_t key_heads, float eps);
+                            std::int64_t key_heads, float eps,
+                            const TensorView& history = TensorView());
 
 } // namespace cookillm

@@ -63,6 +63,10 @@ public:
   // Queues setting `bytes` of this backend's memory at `dst` to zero.
   virtual Status fill_zero(void* dst, std::size_t bytes) = 0;
 
+  // Queues a copy of `bytes` from this backend's memory at `src` to its memory at `dst`; the two
+  // must not overlap.
+  virtual Status copy_on_device(void* dst, const void* src, std::size_t bytes) = 0;
+
   // Bytes of this backend's memory still free, as the device reports them, or nullopt where the
   // backend has no such bound of its own (host memory).
   virtual Result<std::optional<std::size_t>> free_memory() { return std::optional<std::size_t>(); }

@@ -55,9 +55,11 @@ std::size_t deltanet_workspace_bytes(const Config& config, std::int64_t n);
 
 // out (F32 [n, hidden]) = the block applied to x (F32 [n, hidden]); `q8` is x's q8_1 form. The
 // step's long runs take the chunked rule where layer.chunked, its other rows the rule token by
-// token.
+// token. `after`, when given (a state of at least n slots), takes each row's slot state just
+// after that row, in its slot of the same index; then every row takes the rule token by token.
 Status deltanet_decode(Backend& backend, DeviceArena& scratch, const TensorView& out,
                        const TensorView& x, const TensorView& q8, const DeltaNet& layer,
-                       const DeltaNetState& state, const Step& step, const Config& config);
+                       const DeltaNetState& state, const Step& step, const Config& config,
+                       const DeltaNetState* after = nullptr);
 
 } // namespace cookillm::qwen4

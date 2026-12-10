@@ -38,7 +38,11 @@ const char* usage() {
          "  --context <n>        tokens each request holds, prompt included (default 131072)\n"
          "  --kv f16|q4_0        the attention cache format (default q4_0)\n"
          "  --step-tokens <n>    tokens per step (default the largest that fits)\n"
-         "  --device cuda|host   where to run (default cuda)\n";
+         "  --device cuda|host   where to run (default cuda)\n"
+         "  --mtp                draft a token ahead with the multi-token prediction block,\n"
+         "                       checked by the model in the same step\n"
+         "  --no-warm            skip reading the n-gram table (about 41 GB) into the page cache\n"
+         "                       at startup; its rows then come from the disk on first use\n";
 }
 
 Result<Options> parse_options(int argc, const char* const* argv) {
@@ -76,6 +80,10 @@ Result<Options> parse_options(int argc, const char* const* argv) {
         return bad(arg, value);
       }
       options.device = device.value();
+    } else if (arg == "--mtp") {
+      options.mtp = true;
+    } else if (arg == "--no-warm") {
+      options.warm_ngram = false;
     } else if (arg.starts_with("-") || !options.model.empty()) {
       return Status(StatusCode::kInvalidArgument, std::string(arg) + ": not an option");
     } else {
@@ -85,8 +93,11 @@ Result<Options> parse_options(int argc, const char* const* argv) {
   if (options.model.empty() || !options.model.ends_with(".gguf")) {
     return Status(StatusCode::kInvalidArgument, "a Qwen4 GGUF checkpoint is required");
   }
-  if (options.step_tokens != 0 && options.step_tokens < options.slots) {
-    return Status(StatusCode::kInvalidArgument, "--step-tokens: at least --slots");
+  const int least = options.mtp ? 2 * options.slots : options.slots;
+  if (options.step_tokens != 0 && options.step_tokens < least) {
+    return Status(StatusCode::kInvalidArgument,
+                  options.mtp ? "--step-tokens: at least twice --slots with --mtp"
+                              : "--step-tokens: at least --slots");
   }
   return options;
 }

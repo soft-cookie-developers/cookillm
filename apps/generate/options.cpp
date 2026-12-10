@@ -51,6 +51,10 @@ const char* usage() {
          "  --step-tokens <n>    Qwen4: prompt tokens per step (default the largest that fits)\n"
          "  --kv f16|q4_0        Qwen4: the attention cache format (default f16)\n"
          "  --context <n>        Qwen4: tokens the cache holds (default the prompt and --max-new)\n"
+         "  --mtp                Qwen4: draft a token ahead with the multi-token prediction\n"
+         "                       block, checked by the model in the same step\n"
+         "  --warm-ngram         Qwen4: read the n-gram table (about 41 GB) into the page cache\n"
+         "                       before the prompt\n"
          "  --ignore-eos         keep going past the end-of-sequence tokens\n";
 }
 
@@ -107,6 +111,10 @@ Result<Options> parse_options(int argc, const char* const* argv) {
       if (options.context < 0) {
         return bad(arg, value);
       }
+    } else if (arg == "--mtp") {
+      options.mtp = true;
+    } else if (arg == "--warm-ngram") {
+      options.warm_ngram = true;
     } else if (arg == "--ignore-eos") {
       options.ignore_eos = true;
     } else if (arg.starts_with("-") || !options.model_dir.empty()) {

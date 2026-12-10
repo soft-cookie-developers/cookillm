@@ -23,6 +23,10 @@ struct Options {
   // Tokens per step; 0 for the largest that fits.
   int step_tokens = 0;
   apps::DeviceChoice device = apps::DeviceChoice::kCuda;
+  // Speculative steps with the checkpoint's multi-token prediction block.
+  bool mtp = false;
+  // Read the whole n-gram table into the page cache at startup.
+  bool warm_ngram = true;
 };
 
 const char* usage();

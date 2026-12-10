@@ -86,6 +86,107 @@ TEST_F(GgmlMatvecGpuTest, MatchesLlamaCppBitForBit) {
   }
 }
 
+// Each column of a product of two to four columns equals that column taken alone, bit for bit, so
+// that a speculative check of up to four tokens gives the logits single steps give. Five to eight
+// columns run on two warps, as in llama.cpp, and add in another order.
+TEST_F(GgmlMatvecGpuTest, EachColumnMatchesItsOneColumnProduct) {
+  for (const testing::MmvqRef& ref : refs_) {
+    void* weights = upload(ref.weights.data(), ref.weights.size());
+    const TensorView weight_view =
+        device_view(weights, DType::kU8, Dims({ref.rows, ref.row_bytes}));
+    for (const testing::ProductCase& c : ref.plain) {
+      if (c.tokens < 2 || c.tokens > std::min(4, ggml_matvec_max_cols(ref.type, ref.cols))) {
+        continue;
+      }
+      SCOPED_TRACE(std::string(ggml_type_name(ref.type)) + " " + ref.tensor + ", " +
+                   std::to_string(c.tokens) + " columns");
+      const TensorView in = quantized(c, c.tokens, ref.cols);
+      void* together = arena_.allocate(c.out.values.size() * sizeof(float)).value();
+      ASSERT_TRUE(ggml_matvec(cuda_, device_view(together, DType::kF32, Dims({c.tokens, ref.rows})),
+                              weight_view, ref.type, in)
+                      .is_ok());
+      std::vector<float> alone(c.out.values.size());
+      for (std::int64_t t = 0; t < c.tokens; ++t) {
+        void* out = arena_.allocate(static_cast<std::size_t>(ref.rows) * sizeof(float)).value();
+        ASSERT_TRUE(ggml_matvec(cuda_, device_view(out, DType::kF32, Dims({1, ref.rows})),
+                                weight_view, ref.type, in.narrow(0, t, 1).value())
+                        .is_ok());
+        ASSERT_TRUE(cuda_
+                        .copy_to_host(alone.data() + t * ref.rows, out,
+                                      static_cast<std::size_t>(ref.rows) * sizeof(float))
+                        .is_ok());
+      }
+      ASSERT_TRUE(cuda_.synchronize().is_ok());
+      EXPECT_EQ(count_differences(together, alone), 0u) << "of " << alone.size();
+    }
+    arena_.reset();
+  }
+}
+
+// Each token of an expert product of several tokens equals that token taken alone, bit for bit,
+// plain and SwiGLU.
+TEST_F(GgmlMatvecGpuTest, EachExpertTokenMatchesItsOneTokenProduct) {
+  for (const testing::MmvqRef& ref : refs_) {
+    if (ref.expert_cases.empty()) {
+      continue;
+    }
+    const Dims weight_shape({ref.experts, ref.expert_rows, ref.expert_row_bytes});
+    const TensorView gate = device_view(
+        upload(ref.expert_weights.data(), ref.expert_weights.size()), DType::kU8, weight_shape);
+    const TensorView up =
+        ref.expert_up_weights.empty()
+            ? TensorView()
+            : device_view(upload(ref.expert_up_weights.data(), ref.expert_up_weights.size()),
+                          DType::kU8, weight_shape);
+    for (const bool glu : {false, true}) {
+      if (glu && up.rank() == 0) {
+        continue;
+      }
+      for (const testing::ProductCase& c : ref.expert_cases) {
+        if (c.tokens < 2 || c.tokens > ggml_matvec_experts_max_tokens(ref.type)) {
+          continue;
+        }
+        SCOPED_TRACE(std::string(ggml_type_name(ref.type)) + " " + ref.expert_tensor + ", " +
+                     std::to_string(c.tokens) + " tokens, " + std::to_string(c.n_in) +
+                     " activation rows each" + (glu ? ", SwiGLU" : ""));
+        const TensorView q = quantized(c, c.tokens * c.n_in, ref.expert_cols);
+        const TensorView in =
+            device_view(q.data(), DType::kU8, Dims({c.tokens, c.n_in, q.shape()[1]}));
+        const TensorView ids =
+            device_view(upload(c.ids.data(), c.ids.size() * sizeof(std::int32_t)), DType::kI32,
+                        Dims({c.tokens, ref.slots}));
+        const auto product = [&](const TensorView& out, const TensorView& x,
+                                 const TensorView& chosen) {
+          return glu ? ggml_matvec_experts_glu(cuda_, out, gate, up, ref.type, x, chosen)
+                     : ggml_matvec_experts(cuda_, out, gate, ref.type, x, chosen);
+        };
+        void* together = arena_.allocate(c.out.values.size() * sizeof(float)).value();
+        ASSERT_TRUE(product(device_view(together, DType::kF32,
+                                        Dims({c.tokens, ref.slots, ref.expert_rows})),
+                            in, ids)
+                        .is_ok());
+        const std::size_t per_token = static_cast<std::size_t>(ref.slots * ref.expert_rows);
+        std::vector<float> alone(c.out.values.size());
+        for (std::int64_t t = 0; t < c.tokens; ++t) {
+          void* out = arena_.allocate(per_token * sizeof(float)).value();
+          ASSERT_TRUE(product(device_view(out, DType::kF32, Dims({1, ref.slots, ref.expert_rows})),
+                              in.narrow(0, t, 1).value(), ids.narrow(0, t, 1).value())
+                          .is_ok());
+          ASSERT_TRUE(
+              cuda_.copy_to_host(alone.data() + t * per_token, out, per_token * sizeof(float))
+                  .is_ok());
+        }
+        ASSERT_TRUE(cuda_.synchronize().is_ok());
+        EXPECT_EQ(count_differences(together, alone), 0u) << "of " << alone.size();
+      }
+    }
+    arena_.reset();
+  }
+}
+
+// One token against llama.cpp's kernel. Several tokens run as several one-token products (see
+// EachExpertTokenMatchesItsOneTokenProduct), not as llama.cpp's several-token kernel, whose
+// references these cases also hold.
 TEST_F(GgmlMatvecGpuTest, ExpertsMatchLlamaCppBitForBit) {
   for (const testing::MmvqRef& ref : refs_) {
     if (ref.expert_cases.empty()) {
@@ -95,6 +196,9 @@ TEST_F(GgmlMatvecGpuTest, ExpertsMatchLlamaCppBitForBit) {
     const TensorView weight_view = device_view(
         weights, DType::kU8, Dims({ref.experts, ref.expert_rows, ref.expert_row_bytes}));
     for (const testing::ProductCase& c : ref.expert_cases) {
+      if (c.tokens != 1) {
+        continue;
+      }
       SCOPED_TRACE(std::string(ggml_type_name(ref.type)) + " " + ref.expert_tensor + ", " +
                    std::to_string(c.tokens) + " tokens, " + std::to_string(c.n_in) +
                    " activation rows each");
@@ -134,6 +238,7 @@ TEST_F(GgmlMatvecGpuTest, GluMatchesLlamaCppBitForBit) {
   }
 }
 
+// One token, as ExpertsMatchLlamaCppBitForBit.
 TEST_F(GgmlMatvecGpuTest, ExpertsGluMatchLlamaCppBitForBit) {
   for (const testing::MmvqRef& ref : refs_) {
     if (ref.expert_glu_cases.empty()) {
@@ -146,6 +251,9 @@ TEST_F(GgmlMatvecGpuTest, ExpertsGluMatchLlamaCppBitForBit) {
         device_view(upload(ref.expert_up_weights.data(), ref.expert_up_weights.size()), DType::kU8,
                     weight_shape);
     for (const testing::ProductCase& c : ref.expert_glu_cases) {
+      if (c.tokens != 1) {
+        continue;
+      }
       SCOPED_TRACE(std::string(ggml_type_name(ref.type)) + " " + ref.expert_tensor + ", " +
                    std::to_string(c.tokens) + " tokens, " + std::to_string(c.n_in) +
                    " activation rows each");
@@ -175,7 +283,7 @@ TEST_F(GgmlMatvecGpuTest, ExpertsWithAPartialRowBlockMatchWholeBlocks) {
     constexpr std::int64_t kShort = 33;
     ASSERT_GT(ref.expert_rows, kShort);
     for (const testing::ProductCase& c : ref.expert_cases) {
-      if (c.n_in != 1 || (c.tokens != 1 && c.tokens != 2)) {
+      if (c.n_in != 1 || c.tokens != 1) {
         continue;
       }
       SCOPED_TRACE(std::string(ggml_type_name(ref.type)) + ", " + std::to_string(c.tokens) +
@@ -216,7 +324,7 @@ TEST_F(GgmlMatvecGpuTest, NegativeExpertIdsGiveZeroRows) {
       continue;
     }
     for (const testing::ProductCase& c : ref.expert_cases) {
-      if (c.n_in != 1 || (c.tokens != 1 && c.tokens != 2)) {
+      if (c.n_in != 1 || c.tokens != 1) {
         continue;
       }
       SCOPED_TRACE(std::string(ggml_type_name(ref.type)) + ", " + std::to_string(c.tokens) +

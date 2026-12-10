@@ -81,6 +81,26 @@ Result<Cache> create_cache(Backend& backend, DeviceArena& arena, const Config& c
 // positions need no clearing: a sequence reads only what it wrote.
 Status clear_slot(Backend& backend, const Cache& cache, std::int64_t slot);
 
+// The recurrent state each row of a step left, for steps of up to `rows` rows: the DeltaNet and
+// n-gram states a step that is given it (enqueue_step) writes just after each row, at the row's
+// index. A step that checks speculative tokens keeps the state of the last one it accepts with
+// restore_row(). Attention needs nothing kept: a later step writes over the rejected positions.
+struct StateHistory {
+  std::vector<std::optional<DeltaNetState>> deltanet; // per layer, when recurrent
+  std::optional<NgramState> ngram;
+  std::int64_t rows = 0;
+};
+
+std::size_t state_history_bytes(const Config& config, std::int64_t rows);
+
+Result<StateHistory> create_state_history(Backend& backend, DeviceArena& arena,
+                                          const Config& config, std::int64_t rows);
+
+// Sets the recurrent state of `slot` to what row `row` of the last step that wrote `history` left:
+// that step's later rows of the slot are as if never run.
+Status restore_row(Backend& backend, const Cache& cache, const StateHistory& history,
+                   std::int64_t slot, std::int64_t row);
+
 // One row of a step: a sequence's new token, its slot and position, and the tokens before it in
 // the sequence (oldest first; the n-gram hash reads the last few). Rows that share a slot are one
 // run of that sequence's next tokens: adjacent, at consecutive positions, in order. A step gives
@@ -147,9 +167,12 @@ std::size_t scratch_bytes(const Backend& backend, const Model& model, std::int64
 // `streams`, when given (F32 [n, hc * hidden]), holds the residual streams in place of scratch, so
 // after the step it holds every row's streams after the last layer, before the head mixer: the h
 // the multi-token prediction block reads (model/qwen4/mtp.hpp).
+// `history`, when given, takes each row's recurrent state (StateHistory); the step then has at
+// most history->rows rows and no long run.
 Status enqueue_step(Backend& backend, DeviceArena& scratch, const TensorView& logits,
                     const StepInputs& inputs, std::span<const Run> long_runs, const Model& model,
-                    const Cache& cache, const TensorView& streams = TensorView());
+                    const Cache& cache, const TensorView& streams = TensorView(),
+                    const StateHistory* history = nullptr);
 
 // prepare_step, upload_step and enqueue_step with inputs from `scratch`, then waits for the
 // backend. `scratch` needs scratch_bytes plus step_input_bytes for the rows, and `logits` holds a

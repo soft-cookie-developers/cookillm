@@ -75,8 +75,16 @@ constexpr int matvec_rows_per_block(GgmlType type, int ncols_dst, bool small_k) 
   return 2;
 }
 
+// The activation row of output channel `channel_dst` of an expert product run one channel per
+// (token, slot): token channel_dst / slots, its activation row (channel_dst % slots) % n_in.
+// With one token this is llama.cpp's channel_dst % nchannels_y.
+__device__ __forceinline__ std::uint32_t expert_input(std::uint32_t channel_dst,
+                                                      std::uint32_t slots, std::uint32_t n_in) {
+  return channel_dst / slots * n_in + channel_dst % slots % n_in;
+}
+
 // Rows of `nrows` weight rows times ncols_dst activation columns, or, with ids, one weight matrix
-// per channel (blockIdx.y) chosen by ids against activation channel blockIdx.y % nchannels_y.
+// per channel (blockIdx.y) chosen by ids against the activation row expert_input gives.
 // Strides count blocks for x, q8_1 blocks for y and floats for dst. With glu, vx holds the up
 // weights, vgate the gate weights of the same shape, and the result is up * silu(gate), as in
 // llama.cpp's has_fusion path.
@@ -88,8 +96,8 @@ __launch_bounds__(matvec_warps(ncols_dst) * kWarpSize, 1) __global__
                        const std::uint32_t nrows_x, const std::uint32_t nchannels_y,
                        const std::uint32_t stride_row_x, const std::uint32_t stride_col_y,
                        const std::uint32_t stride_col_dst, const std::uint32_t stride_channel_x,
-                       const std::uint32_t stride_channel_y,
-                       const std::uint32_t stride_channel_dst) {
+                       const std::uint32_t stride_channel_y, const std::uint32_t stride_channel_dst,
+                       const std::uint32_t slots) {
   using traits = type_traits<type>;
   constexpr int qk = traits::qk;
   constexpr int qi = traits::qi;
@@ -117,7 +125,7 @@ __launch_bounds__(matvec_warps(ncols_dst) * kWarpSize, 1) __global__
       return;
     }
     channel_x = id;
-    channel_y = channel_dst % nchannels_y;
+    channel_y = expert_input(channel_dst, slots, nchannels_y);
   } else {
     channel_x = 0;
     channel_y = channel_dst;
@@ -224,7 +232,7 @@ __launch_bounds__(4 * kWarpSize, 1) __global__
                               const std::uint32_t stride_row_x,
                               const std::uint32_t stride_channel_x,
                               const std::uint32_t stride_channel_y,
-                              const std::uint32_t stride_channel_dst) {
+                              const std::uint32_t stride_channel_dst, const std::uint32_t slots) {
   static_assert(row_threads == 64 || (row_threads >= 2 && row_threads <= kWarpSize &&
                                       (row_threads & (row_threads - 1)) == 0),
                 "row_threads is a power of two up to a warp, or two warps");
@@ -255,7 +263,7 @@ __launch_bounds__(4 * kWarpSize, 1) __global__
       return;
     }
     channel_x = id;
-    channel_y = channel_dst % nchannels_y;
+    channel_y = expert_input(channel_dst, slots, nchannels_y);
   }
 
   const block_q8_1* y = ((const block_q8_1*)vy) + channel_y * stride_channel_y;
@@ -307,107 +315,6 @@ __launch_bounds__(4 * kWarpSize, 1) __global__
   }
 }
 
-// Expert tokens llama.cpp gives to MMVQ on compute capability 8.6
-// (get_mmvq_mmid_max_batch_turing_plus), the bound of mul_mat_vec_q_moe's blocks.
-constexpr int moe_max_tokens(GgmlType type) {
-  switch (type) {
-  case GgmlType::kIQ2_S:
-  case GgmlType::kIQ3_XXS:
-    return 7;
-  case GgmlType::kIQ3_S:
-    return 6;
-  default:
-    return 8;
-  }
-}
-
-// Expert product of several tokens: one warp per token (threadIdx.y), blockIdx.y the expert slot.
-// With glu, as in mul_mat_vec_q.
-template <GgmlType type, int c_rows_per_block, bool glu>
-__launch_bounds__(moe_max_tokens(type) * kWarpSize, 1) __global__
-    void mul_mat_vec_q_moe(const void* __restrict__ vx, const void* __restrict__ vgate,
-                           const void* __restrict__ vy, const std::int32_t* __restrict__ ids,
-                           float* __restrict__ dst, const std::uint32_t ncols_x,
-                           const std::uint32_t nchannels_y, const std::uint32_t nrows_x,
-                           const std::uint32_t stride_row_x, const std::uint32_t stride_col_y,
-                           const std::uint32_t stride_col_dst, const std::uint32_t stride_channel_x,
-                           const std::uint32_t stride_channel_y,
-                           const std::uint32_t stride_channel_dst, const std::uint32_t ncols_dst,
-                           const std::uint32_t ids_stride) {
-  using traits = type_traits<type>;
-  constexpr int qk = traits::qk;
-  constexpr int qi = traits::qi;
-  constexpr int vdr = traits::vdr;
-  constexpr int warp_size = kWarpSize;
-
-  const std::uint32_t token_idx = threadIdx.y;
-  const int row0 = c_rows_per_block * blockIdx.x;
-  const int blocks_per_row_x = ncols_x / qk;
-  constexpr int blocks_per_iter = vdr * warp_size / qi;
-
-  const std::uint32_t channel_dst = blockIdx.y;
-
-  if (token_idx >= ncols_dst) {
-    return;
-  }
-
-  const std::int32_t id = ids[channel_dst + token_idx * ids_stride];
-  if (id < 0) {
-    // a negative id skips the expert, its rows of the result are zero
-    if (threadIdx.x < c_rows_per_block &&
-        (c_rows_per_block == 1 || std::uint32_t(row0 + threadIdx.x) < nrows_x)) {
-      dst[channel_dst * stride_channel_dst + token_idx * stride_col_dst + row0 + threadIdx.x] =
-          0.0f;
-    }
-    return;
-  }
-  const std::uint32_t channel_x = id;
-  const std::uint32_t channel_y = channel_dst % nchannels_y;
-
-  const block_q8_1* y =
-      ((const block_q8_1*)vy) + channel_y * stride_channel_y + token_idx * stride_col_y;
-  const int kbx_offset = channel_x * stride_channel_x + row0 * stride_row_x;
-
-  // partial sum for each thread
-  float tmp[c_rows_per_block] = {0.0f};
-  [[maybe_unused]] float tmp_gate[c_rows_per_block] = {0.0f};
-
-  for (int kbx = threadIdx.x / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
-    const int kby = kbx * (qk / QK8_1);
-    const int kqs = vdr * (threadIdx.x % (qi / vdr));
-
-#pragma unroll
-    for (int i = 0; i < c_rows_per_block; ++i) {
-      if (c_rows_per_block == 1 || std::uint32_t(row0 + i) < nrows_x) {
-        tmp[i] += traits::vec_dot(vx, &y[kby], kbx_offset + i * stride_row_x + kbx, kqs);
-        if constexpr (glu) {
-          tmp_gate[i] += traits::vec_dot(vgate, &y[kby], kbx_offset + i * stride_row_x + kbx, kqs);
-        }
-      }
-    }
-  }
-
-  // Warp-level reduction only - no shared memory needed
-#pragma unroll
-  for (int i = 0; i < c_rows_per_block; ++i) {
-    tmp[i] = warp_reduce_sum<warp_size>(tmp[i]);
-    if constexpr (glu) {
-      tmp_gate[i] = warp_reduce_sum<warp_size>(tmp_gate[i]);
-    }
-  }
-
-  // Write results
-  if (threadIdx.x < c_rows_per_block &&
-      (c_rows_per_block == 1 || std::uint32_t(row0 + threadIdx.x) < nrows_x)) {
-    float result = tmp[threadIdx.x];
-    if constexpr (glu) {
-      result *= silu(tmp_gate[threadIdx.x]);
-    }
-    dst[channel_dst * stride_channel_dst + token_idx * stride_col_dst + row0 + threadIdx.x] =
-        result;
-  }
-}
-
 // The shape of one product, in the units the kernels take.
 struct MatvecShape {
   std::uint32_t ncols_x = 0;          // weight columns
@@ -421,7 +328,7 @@ struct MatvecShape {
   std::uint32_t stride_channel_y = 0;
   std::uint32_t stride_col_dst = 0;
   std::uint32_t stride_channel_dst = 0;
-  std::uint32_t ids_stride = 0;
+  std::uint32_t slots = 1; // output channels per token: expert slots
 };
 
 // Launches take `vgate` null for a plain product, or the gate weights for up * silu(gate) with
@@ -436,15 +343,15 @@ Status launch_matvec(const void* vx, const void* vgate, const void* vy, const st
   const dim3 grid(static_cast<unsigned>(nblocks), s.nchannels_dst, 1);
   const dim3 block(kWarpSize, matvec_warps(ncols_dst), 1);
   if (vgate != nullptr) {
-    mul_mat_vec_q<type, ncols_dst, small_k, true>
-        <<<grid, block, 0, stream>>>(vx, vgate, vy, ids, dst, s.ncols_x, s.nrows_x, s.nchannels_y,
-                                     s.stride_row_x, s.stride_col_y, s.stride_col_dst,
-                                     s.stride_channel_x, s.stride_channel_y, s.stride_channel_dst);
+    mul_mat_vec_q<type, ncols_dst, small_k, true><<<grid, block, 0, stream>>>(
+        vx, vgate, vy, ids, dst, s.ncols_x, s.nrows_x, s.nchannels_y, s.stride_row_x,
+        s.stride_col_y, s.stride_col_dst, s.stride_channel_x, s.stride_channel_y,
+        s.stride_channel_dst, s.slots);
   } else {
-    mul_mat_vec_q<type, ncols_dst, small_k, false>
-        <<<grid, block, 0, stream>>>(vx, nullptr, vy, ids, dst, s.ncols_x, s.nrows_x, s.nchannels_y,
-                                     s.stride_row_x, s.stride_col_y, s.stride_col_dst,
-                                     s.stride_channel_x, s.stride_channel_y, s.stride_channel_dst);
+    mul_mat_vec_q<type, ncols_dst, small_k, false><<<grid, block, 0, stream>>>(
+        vx, nullptr, vy, ids, dst, s.ncols_x, s.nrows_x, s.nchannels_y, s.stride_row_x,
+        s.stride_col_y, s.stride_col_dst, s.stride_channel_x, s.stride_channel_y,
+        s.stride_channel_dst, s.slots);
   }
   COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
   return Status::ok();
@@ -475,11 +382,11 @@ Status launch_packed(const void* vx, const void* vgate, const void* vy, const st
   if (vgate != nullptr) {
     mul_mat_vec_q_packed<type, row_threads, true><<<grid, block, 0, stream>>>(
         vx, vgate, vy, ids, dst, s.ncols_x, s.nrows_x, s.nchannels_y, s.stride_row_x,
-        s.stride_channel_x, s.stride_channel_y, s.stride_channel_dst);
+        s.stride_channel_x, s.stride_channel_y, s.stride_channel_dst, s.slots);
   } else {
     mul_mat_vec_q_packed<type, row_threads, false><<<grid, block, 0, stream>>>(
         vx, nullptr, vy, ids, dst, s.ncols_x, s.nrows_x, s.nchannels_y, s.stride_row_x,
-        s.stride_channel_x, s.stride_channel_y, s.stride_channel_dst);
+        s.stride_channel_x, s.stride_channel_y, s.stride_channel_dst, s.slots);
   }
   COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
   return Status::ok();
@@ -527,26 +434,19 @@ Status launch_one_column(const void* vx, const void* vgate, const void* vy, cons
 template <GgmlType type>
 Status launch_for_type(const void* vx, const void* vgate, const void* vy, const std::int32_t* ids,
                        float* dst, const MatvecShape& s, cudaStream_t stream) {
-  if (ids != nullptr && s.ncols_dst > 1) {
-    constexpr int rows_per_block = 2;
-    const std::int64_t nblocks =
-        (static_cast<std::int64_t>(s.nrows_x) + rows_per_block - 1) / rows_per_block;
-    COOKILLM_RETURN_IF_ERROR(check_grid_x(nblocks));
-    const dim3 grid(static_cast<unsigned>(nblocks), s.nchannels_dst, 1);
-    const dim3 block(kWarpSize, s.ncols_dst, 1);
-    if (vgate != nullptr) {
-      mul_mat_vec_q_moe<type, rows_per_block, true><<<grid, block, 0, stream>>>(
-          vx, vgate, vy, ids, dst, s.ncols_x, s.nchannels_y, s.nrows_x, s.stride_row_x,
-          s.stride_col_y, s.stride_col_dst, s.stride_channel_x, s.stride_channel_y,
-          s.stride_channel_dst, s.ncols_dst, s.ids_stride);
-    } else {
-      mul_mat_vec_q_moe<type, rows_per_block, false><<<grid, block, 0, stream>>>(
-          vx, nullptr, vy, ids, dst, s.ncols_x, s.nchannels_y, s.nrows_x, s.stride_row_x,
-          s.stride_col_y, s.stride_col_dst, s.stride_channel_x, s.stride_channel_y,
-          s.stride_channel_dst, s.ncols_dst, s.ids_stride);
+  if (ids != nullptr) {
+    // Every (token, slot) runs as the one-token product runs, one output channel each, so a
+    // token's results do not depend on the tokens beside it: a check of several drafted tokens
+    // gives the values single steps give. llama.cpp's several-token kernel (one warp per token)
+    // adds in another order.
+    MatvecShape flat = s;
+    flat.nchannels_dst = s.nchannels_dst * s.ncols_dst;
+    flat.ncols_dst = 1;
+    if (flat.nchannels_dst > 65535) {
+      return Status(StatusCode::kInvalidArgument,
+                    "ggml_matvec: more expert channels than a grid holds");
     }
-    COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
-    return Status::ok();
+    return launch_one_column<type>(vx, vgate, vy, ids, dst, flat, stream);
   }
   switch (s.ncols_dst) {
   case 1:
@@ -662,7 +562,7 @@ MatvecShape experts_shape(GgmlType type, const TensorView& out, const TensorView
   s.stride_col_y = static_cast<std::uint32_t>(n_in) * q8_1_blocks(cols);
   s.stride_channel_dst = static_cast<std::uint32_t>(nrows);
   s.stride_col_dst = static_cast<std::uint32_t>(nrows * slots);
-  s.ids_stride = static_cast<std::uint32_t>(slots);
+  s.slots = static_cast<std::uint32_t>(slots);
   return s;
 }
 

@@ -50,7 +50,8 @@ int ggml_matvec_max_cols(GgmlType type, std::int64_t cols);
 //   out      F32 [n, rows]
 //
 // n is at most ggml_matvec_max_cols(type, cols). All must be contiguous and on the backend's
-// device.
+// device. On CUDA, for n up to 4 each column equals its one-column product bit for bit; from 5
+// columns llama.cpp's kernel runs on fewer warps and adds in another order.
 Status ggml_matvec(Backend& backend, const TensorView& out, const TensorView& weights,
                    GgmlType type, const TensorView& in);
 
@@ -78,13 +79,15 @@ int ggml_matvec_experts_max_tokens(GgmlType type);
 //   out      F32 [tokens, slots, rows]
 //
 // tokens is at most ggml_matvec_experts_max_tokens(type). The ids are not checked against
-// `experts`: they live on the device.
+// `experts`: they live on the device. On CUDA one token is llama.cpp's kernel, bit for bit, and
+// several tokens run as several one-token products, so each token's result equals its one-token
+// product (llama.cpp's several-token kernel adds in another order).
 Status ggml_matvec_experts(Backend& backend, const TensorView& out, const TensorView& weights,
                            GgmlType type, const TensorView& in, const TensorView& ids);
 
 // out[t][s] = up * silu(gate) of the experts ids[t][s] chooses, as ggml_matvec_glu does for
-// ggml_matvec_experts: llama.cpp's fused expert kernels, bit for bit. Zeros where ids[t][s] is
-// negative.
+// ggml_matvec_experts: llama.cpp's fused expert kernel for one token, bit for bit, and several
+// one-token products for several tokens. Zeros where ids[t][s] is negative.
 //
 //   gate, up  U8  [experts, rows, row_bytes]
 //   in, ids, out  as for ggml_matvec_experts

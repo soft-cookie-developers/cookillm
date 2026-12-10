@@ -15,6 +15,6 @@ void ngram_gate(const TensorView& gated, const TensorView& key, const TensorView
 
 Status ngram_conv_add(const TensorView& streams, const TensorView& gated, const TensorView& in,
                       const TensorView& state, const TensorView& weight, std::int64_t dilation,
-                      const TensorView& slots);
+                      const TensorView& slots, const TensorView& after);
 
 } // namespace cookillm::host

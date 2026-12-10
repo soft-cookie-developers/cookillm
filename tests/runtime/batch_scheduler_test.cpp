@@ -15,11 +15,14 @@ namespace {
 constexpr int kVocab = 8;
 
 // A session that records each step and answers with logits whose largest entry is the number of
-// tokens the row's sequence holds, modulo the vocabulary.
+// tokens the row's sequence holds, modulo the vocabulary. With `drafting` it takes speculative
+// steps too: its draft is the token a plain step would give, except every `wrong_every`th draft.
 class FakeSession final : public StepSession {
 public:
-  FakeSession(int max_sequences, int max_step_tokens, int max_tokens)
-      : max_sequences_(max_sequences), max_step_tokens_(max_step_tokens), max_tokens_(max_tokens) {}
+  FakeSession(int max_sequences, int max_step_tokens, int max_tokens, bool drafting = false,
+              int wrong_every = 0)
+      : max_sequences_(max_sequences), max_step_tokens_(max_step_tokens), max_tokens_(max_tokens),
+        drafting_(drafting), wrong_every_(wrong_every) {}
 
   Result<int> add_sequence() override {
     for (int seq = 0; seq < max_sequences_; ++seq) {
@@ -55,6 +58,44 @@ public:
   int max_sequences() const override { return max_sequences_; }
   int max_tokens() const override { return max_tokens_; }
 
+  bool drafts() const override { return drafting_; }
+  bool can_verify(int seq) const override { return lengths_.at(seq) + 2 <= max_tokens_; }
+  Result<std::vector<std::int32_t>> draft(std::span<const int> seqs,
+                                          std::span<const std::int32_t> /*next*/) override {
+    std::vector<std::int32_t> guesses;
+    for (const int seq : seqs) {
+      ++drafted;
+      const bool wrong = wrong_every_ > 0 && drafted % wrong_every_ == 0;
+      guesses.push_back((lengths_.at(seq) + 1 + (wrong ? 1 : 0)) % kVocab);
+    }
+    return guesses;
+  }
+  Result<std::vector<float>> verify(std::span<const int> seqs, std::span<const std::int32_t> next,
+                                    std::span<const std::int32_t> guess) override {
+    std::vector<float> logits(2 * seqs.size() * kVocab, 0.0f);
+    for (std::size_t i = 0; i < seqs.size(); ++i) {
+      verified.push_back({seqs[i], next[i], guess[i]});
+      const int length = lengths_.at(seqs[i]);
+      logits[(2 * i) * kVocab + static_cast<std::size_t>((length + 1) % kVocab)] = 1.0f;
+      logits[(2 * i + 1) * kVocab + static_cast<std::size_t>((length + 2) % kVocab)] = 1.0f;
+    }
+    return logits;
+  }
+  Status settle(int seq, bool kept) override {
+    lengths_.at(seq) += kept ? 2 : 1;
+    kept_count += kept ? 1 : 0;
+    return Status::ok();
+  }
+
+  struct Check {
+    int seq;
+    std::int32_t next;
+    std::int32_t guess;
+  };
+  std::vector<Check> verified;
+  int drafted = 0;
+  int kept_count = 0;
+
   struct Step {
     std::vector<int> seqs;
     std::vector<std::int32_t> ids;
@@ -67,6 +108,8 @@ private:
   int max_sequences_;
   int max_step_tokens_;
   int max_tokens_;
+  bool drafting_;
+  int wrong_every_;
   std::map<int, int> lengths_;
 };
 
@@ -137,6 +180,34 @@ TEST(BatchScheduler, SamplesFirstThenFillsTheStepWithPrompts) {
   EXPECT_EQ(results[0].tokens, (std::vector<std::int32_t>{5, 6}));
   EXPECT_EQ(results[1].tokens, (std::vector<std::int32_t>{3, 4}));
   EXPECT_EQ(session.removed, 2);
+}
+
+TEST(BatchScheduler, SpeculativeStepsGiveThePlainStepsTokens) {
+  std::vector<std::vector<std::int32_t>> plain;
+  {
+    FakeSession session(2, 8, 64);
+    for (const Result_& r : run_all(session, {job({1, 2, 3}, 9), job({4, 5}, 6)})) {
+      plain.push_back(r.tokens);
+    }
+  }
+  for (const int wrong_every : {0, 3}) {
+    FakeSession session(2, 8, 64, true, wrong_every);
+    const auto results = run_all(session, {job({1, 2, 3}, 9), job({4, 5}, 6)});
+    ASSERT_EQ(results.size(), plain.size());
+    for (std::size_t i = 0; i < results.size(); ++i) {
+      EXPECT_TRUE(results[i].outcome.status.is_ok());
+      EXPECT_EQ(results[i].tokens, plain[i]) << "job " << i << ", wrong_every " << wrong_every;
+      EXPECT_EQ(results[i].outcome.new_tokens, static_cast<int>(plain[i].size()));
+      EXPECT_GT(results[i].outcome.drafts, 0);
+    }
+    EXPECT_FALSE(session.verified.empty());
+    EXPECT_EQ(results[0].outcome.accepted + results[1].outcome.accepted, session.kept_count);
+    if (wrong_every == 0) {
+      EXPECT_EQ(session.kept_count, session.drafted);
+    } else {
+      EXPECT_LT(session.kept_count, session.drafted);
+    }
+  }
 }
 
 TEST(BatchScheduler, AJobWaitsForAFreeSequence) {

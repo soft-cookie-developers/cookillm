@@ -32,6 +32,19 @@ __device__ inline float conv_input(const float* in, std::int64_t in_stride, cons
   return lag <= before ? in[(t - lag) * in_stride + c] : h[history - (lag - before)];
 }
 
+// The state of channel c just after row t, its last `history` inputs oldest first, into `dst`:
+// t's run's inputs from the step and those from before the run from the slot's state `h` as the
+// step found it.
+__device__ inline void conv_window_after(const float* in, std::int64_t in_stride, const float* h,
+                                         std::int64_t t, std::int64_t c, int before, int history,
+                                         float* dst) {
+  for (int i = 0; i < history; ++i) {
+    const int lag = history - 1 - i;
+    dst[i] =
+        lag == 0 ? in[t * in_stride + c] : conv_input(in, in_stride, h, t, c, lag, before, history);
+  }
+}
+
 // For row t, the last of its run, and channel c: replace the slot's state with the run's last
 // `history` inputs, taking those from before the run from the state as it was. Rows that end no
 // run, and rows of a slot outside the state, leave it.
@@ -46,12 +59,7 @@ __device__ inline void advance_conv_state(const float* in, std::int64_t in_strid
   const int before = run_before(slots, t, history);
   float* h = state + (slot * channels + c) * history;
   float next[kMaxConvHistory];
-  // next[i] is the input history - 1 - i rows before t, t's own last.
-  for (int i = 0; i < history; ++i) {
-    const int lag = history - 1 - i;
-    next[i] =
-        lag == 0 ? in[t * in_stride + c] : conv_input(in, in_stride, h, t, c, lag, before, history);
-  }
+  conv_window_after(in, in_stride, h, t, c, before, history, next);
   for (int i = 0; i < history; ++i) {
     h[i] = next[i];
   }

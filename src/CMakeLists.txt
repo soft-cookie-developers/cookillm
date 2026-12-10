@@ -200,6 +200,7 @@ add_library(cookillm_runtime STATIC
   runtime/logprobs.cpp
   runtime/generator.cpp
   runtime/qwen4_session.cpp
+  runtime/qwen4_drafts.cpp
   runtime/step_tokens.cpp)
 target_link_libraries(cookillm_runtime
   PUBLIC cookillm_model cookillm_qwen4

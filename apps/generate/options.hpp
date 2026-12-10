@@ -26,6 +26,10 @@ struct Options {
   int step_tokens = 0;
   qwen4::KvFormat kv = qwen4::KvFormat::kF16;
   int context = 0;
+  // Qwen4: speculative steps with the checkpoint's multi-token prediction block.
+  bool mtp = false;
+  // Qwen4: read the whole n-gram table into the page cache before the prompt.
+  bool warm_ngram = false;
 };
 
 // The usage text.

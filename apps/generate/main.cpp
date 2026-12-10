@@ -22,8 +22,15 @@ void report(const cookillm::generate::Options& options, const cookillm::Generati
   std::fprintf(stderr, "prompt: %zu tokens in %.2f s, %.2f tokens/s\n", options.prompt_ids.size(),
                generation.prompt_seconds, prompt / generation.prompt_seconds);
   if (generation.decode_steps > 0) {
-    std::fprintf(stderr, "decode: %d steps in %.2f s, %.2f tokens/s\n", generation.decode_steps,
-                 generation.decode_seconds, generation.decode_steps / generation.decode_seconds);
+    // The first new token comes from the prompt's step; the decode steps give the rest.
+    const auto decoded = static_cast<double>(generation.tokens.size() - 1);
+    std::fprintf(stderr, "decode: %.0f tokens in %d steps, %.2f s, %.2f tokens/s\n", decoded,
+                 generation.decode_steps, generation.decode_seconds,
+                 decoded / generation.decode_seconds);
+  }
+  if (generation.drafts > 0) {
+    std::fprintf(stderr, "mtp: %d of %d drafted tokens accepted (%.1f%%)\n", generation.accepted,
+                 generation.drafts, 100.0 * generation.accepted / generation.drafts);
   }
   std::fprintf(stderr, "%s after %zu new tokens\n",
                generation.stopped ? "stopped on an end-of-sequence token" : "reached --max-new",
@@ -49,14 +56,22 @@ cookillm::GenerateOptions generate_options(const cookillm::generate::Options& op
 // A Qwen4 GGUF checkpoint, named by its first shard.
 Status run_qwen4(const cookillm::generate::Options& options) {
   std::unique_ptr<cookillm::apps::LoadedQwen4> loaded;
-  COOKILLM_ASSIGN_OR_RETURN(loaded, cookillm::apps::load_qwen4(options.model_dir, options.device));
+  cookillm::apps::LoadOptions load;
+  load.mtp = options.mtp;
+  load.warm_ngram = options.warm_ngram;
+  COOKILLM_ASSIGN_OR_RETURN(loaded,
+                            cookillm::apps::load_qwen4(options.model_dir, options.device, load));
   std::fprintf(stderr, "loaded %zu layers, %.2f GiB of weights, in %.1f s\n",
                loaded->model.layers.size(), cookillm::apps::gib(loaded->weights->used()),
                loaded->load_seconds);
+  if (options.warm_ngram) {
+    std::fprintf(stderr, "n-gram table read into the page cache in %.1f s\n", loaded->warm_seconds);
+  }
   cookillm::Qwen4Limits limits;
   limits.max_tokens = std::max(static_cast<int>(options.prompt_ids.size()) + options.max_new_tokens,
                                options.context);
   limits.kv = options.kv;
+  limits.mtp = options.mtp;
   limits.max_step_tokens = options.step_tokens;
   if (limits.max_step_tokens == 0) {
     COOKILLM_ASSIGN_OR_RETURN(limits.max_step_tokens,
@@ -66,8 +81,8 @@ Status run_qwen4(const cookillm::generate::Options& options) {
                limits.max_tokens, limits.max_step_tokens,
                cookillm::apps::gib(
                    cookillm::Qwen4Session::memory_bytes(*loaded->backend, loaded->model, limits)));
-  Result<cookillm::Qwen4Session> made =
-      cookillm::Qwen4Session::create(*loaded->backend, loaded->model, limits);
+  Result<cookillm::Qwen4Session> made = cookillm::Qwen4Session::create(
+      *loaded->backend, loaded->model, limits, loaded->mtp ? &*loaded->mtp : nullptr);
   COOKILLM_RETURN_IF_ERROR(made.status());
   cookillm::Qwen4Session session = std::move(made).value();
   bool first = true;

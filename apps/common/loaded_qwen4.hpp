@@ -9,6 +9,7 @@
 #include "device.hpp"
 #include "io/gguf_checkpoint.hpp"
 #include "model/qwen4/model.hpp"
+#include "model/qwen4/mtp.hpp"
 #include "runtime/qwen4_session.hpp"
 
 #include <memory>
@@ -25,13 +26,30 @@ struct LoadedQwen4 {
   std::unique_ptr<Backend> backend;
   std::optional<DeviceArena> weights;
   qwen4::Model model;
+  // The multi-token prediction block, when asked for.
+  std::optional<DeviceArena> mtp_weights;
+  std::optional<qwen4::Mtp> mtp;
   double load_seconds = 0.0;
+  double warm_seconds = 0.0; // reading the n-gram table into the page cache, when asked for
 };
 
-// Opens `first_shard` and the shards named after it, and loads the model. Held by pointer: the
-// model points into the weights arena and the checkpoint's mapping.
-Result<std::unique_ptr<LoadedQwen4>> load_qwen4(const std::string& first_shard,
-                                                DeviceChoice device);
+struct LoadOptions {
+  // Load the multi-token prediction block too (kNotFound when the checkpoint has none).
+  bool mtp = false;
+  // Read the whole n-gram table into the page cache before returning, so that no step waits on
+  // the disk for its rows. The table is about 41 GB.
+  bool warm_ngram = false;
+  // Once the weights are on the device, drop the pages of the shards they came from, from the
+  // process and from the page cache (MappedFile::release). For a long-lived process: the next one
+  // to load reads them from the disk again.
+  bool release_weight_files = false;
+};
+
+// Opens `first_shard` and the shards named after it, and loads the model, reading the weight
+// shards front to back. The shard of the n-gram table is never released, its rows being read every
+// step. Held by pointer: the model points into the weights arena and the checkpoint's mapping.
+Result<std::unique_ptr<LoadedQwen4>> load_qwen4(const std::string& first_shard, DeviceChoice device,
+                                                const LoadOptions& options = {});
 
 // The prompt tokens per step for `limits` when the command line names none: the largest step
 // whose session fits in the device's free memory, less kRecordingReserveBytes. On a backend with no

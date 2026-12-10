@@ -106,6 +106,11 @@ std::vector<std::int32_t> ngram_rows(std::int32_t token, std::span<const std::in
   return rows;
 }
 
+const MappedFile* ngram_table_file(const GgufCheckpoint& checkpoint) {
+  const GgufCheckpointTensor table = checkpoint.find(kTableName);
+  return table.info == nullptr ? nullptr : &table.shard->mapping();
+}
+
 Status prefetch_ngram_rows(std::span<const std::int32_t> rows, const Ngram& layer,
                            const NgramConfig& config) {
   const auto row_bytes = static_cast<std::size_t>(config.head_dim) * 2;
@@ -134,7 +139,7 @@ std::vector<float> ngram_embedding(std::span<const std::int32_t> rows, const Ngr
 
 Status ngram_decode(Backend& backend, DeviceArena& scratch, const TensorView& streams,
                     const TensorView& embedding, const Ngram& layer, const NgramState& state,
-                    const Step& step, const Config& config) {
+                    const Step& step, const Config& config, const NgramState* after) {
   const std::int64_t n = step.n;
   const std::int64_t width = static_cast<std::int64_t>(config.hc) * config.hidden;
   const Device device = backend.device();
@@ -171,8 +176,12 @@ Status ngram_decode(Backend& backend, DeviceArena& scratch, const TensorView& st
     TensorView conv_in;
     COOKILLM_ASSIGN_OR_RETURN(conv_in,
                               TensorView::contiguous(query.data(), DType::kF32, flat, device));
+    TensorView conv_after;
+    if (after != nullptr) {
+      COOKILLM_ASSIGN_OR_RETURN(conv_after, after->conv.narrow(0, 0, n));
+    }
     return ngram_conv_add(backend, streams_flat, gated_flat, conv_in, state.conv, layer.conv,
-                          config.ngram.ngram_size, step.slots);
+                          config.ngram.ngram_size, step.slots, conv_after);
   }();
   COOKILLM_RETURN_IF_ERROR(scratch.release_to(before));
   return status;
