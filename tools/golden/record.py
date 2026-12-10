@@ -1,8 +1,7 @@
 """Records golden generations from a running vLLM server for the engine to be compared against.
 
-Eight fixed prompts: four short, two of about 4k tokens and two of about 16k. The long ones ask
-for a summary of a vLLM source file, read from the installed package, so every prompt can be
-rebuilt from this script and the venv alone. Each prompt goes to /v1/completions as token ids, so
+The eight prompts come from prompts.py, built with the model's Hugging Face tokenizer and the
+installed vllm package. Each prompt goes to /v1/completions as token ids, so
 the server sees exactly the ids recorded here, and generates greedily (temperature 0) with the top
 20 log probabilities of every generated token. Prompt log probabilities stay off.
 
@@ -23,60 +22,33 @@ from pathlib import Path
 import vllm
 from transformers import AutoTokenizer
 
+import prompts
+
 MAX_TOKENS = 256
 LOGPROBS = 20
 
-SHORT = [
-    ("raw_capital", None, "The capital of France is"),
-    ("chat_linked_list", "Write a C++ function that reverses a singly linked list in place.", None),
-    ("chat_threads", "Explain the difference between a process and a thread in three sentences.", None),
-    ("chat_arithmetic", "What is 17 multiplied by 23? Show the steps.", None),
-]
 
-# (name, source file under the vllm package, prompt length in tokens)
-LONG = [
-    ("summary_4k_core", "v1/engine/core.py", 4096),
-    ("summary_4k_qwen3_5", "model_executor/models/qwen3_5.py", 4096),
-    ("summary_16k_scheduler", "v1/core/sched/scheduler.py", 16384),
-    ("summary_16k_model_runner", "v1/worker/gpu_model_runner.py", 16384),
-]
+class HFTokenizer:
+    """prompts.py's tokenizer interface over a Hugging Face tokenizer."""
 
-INSTRUCTION = "Summarize what the following Python module does.\n\n"
+    def __init__(self, model_dir):
+        self.tokenizer = AutoTokenizer.from_pretrained(model_dir)
 
+    def encode(self, text):
+        return self.tokenizer.encode(text, add_special_tokens=False)
 
-def chat_ids(tokenizer, text):
-    templated = tokenizer.apply_chat_template(
-        [{"role": "user", "content": text}],
-        add_generation_prompt=True,
-        enable_thinking=False,
-        tokenize=False,
-    )
-    # The template writes the special tokens itself.
-    return tokenizer.encode(templated, add_special_tokens=False)
+    def decode(self, ids):
+        return self.tokenizer.decode(ids)
 
-
-def long_prompt_ids(tokenizer, source, target):
-    """The chat prompt holding as much of the source's start as fits in target tokens."""
-    overhead = len(chat_ids(tokenizer, INSTRUCTION))
-    content = tokenizer.encode(source, add_special_tokens=False)
-    keep = target - overhead
-    # Decoding a cut and encoding it again can shift a token at the edge; shrink until it fits.
-    while True:
-        ids = chat_ids(tokenizer, INSTRUCTION + tokenizer.decode(content[:keep]))
-        if len(ids) <= target:
-            return ids
-        keep -= len(ids) - target
-
-
-def build_prompts(tokenizer):
-    prompts = []
-    for name, chat, raw in SHORT:
-        ids = chat_ids(tokenizer, chat) if chat else tokenizer.encode(raw, add_special_tokens=False)
-        prompts.append((name, ids))
-    package = Path(vllm.__file__).parent
-    for name, relative, target in LONG:
-        prompts.append((name, long_prompt_ids(tokenizer, (package / relative).read_text(), target)))
-    return prompts
+    def chat_ids(self, text):
+        templated = self.tokenizer.apply_chat_template(
+            [{"role": "user", "content": text}],
+            add_generation_prompt=True,
+            enable_thinking=False,
+            tokenize=False,
+        )
+        # The template writes the special tokens itself.
+        return self.encode(templated)
 
 
 def complete(base_url, served_name, ids):
@@ -128,7 +100,7 @@ def main():
     model_dir, base_url, served_name, flags_file, out_dir = sys.argv[1:]
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    tokenizer = AutoTokenizer.from_pretrained(model_dir)
+    tokenizer = HFTokenizer(model_dir)
 
     run = {
         "model_dir": model_dir,
@@ -140,7 +112,7 @@ def main():
         "temperature": 0.0,
         "prompts": [],
     }
-    for name, ids in build_prompts(tokenizer):
+    for name, ids in prompts.build_prompts(tokenizer, Path(vllm.__file__).parent):
         start = time.monotonic()
         reply = complete(base_url, served_name, ids)
         seconds = time.monotonic() - start
