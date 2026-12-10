@@ -9,8 +9,8 @@
 // Kept from llama.cpp's fusion: the gate of a SwiGLU feed-forward, up * silu(gate) in one kernel.
 // Left out from llama.cpp: the other fused activations, biases and scales, the shared expert in
 // the routed experts' launch, the sample dimension, programmatic dependent launch, and the
-// parameter tables of other GPUs. Added: for one activation column and
-// short rows, mul_mat_vec_q_packed computes several rows per CUDA block with the same arithmetic.
+// parameter tables of other GPUs. Added: for one to four activation columns and short rows,
+// mul_mat_vec_q_packed computes several rows per CUDA block with the same arithmetic as one column.
 // Changed: rows past the end of the matrix are neither read nor written. llama.cpp's kernels read
 // whole blocks of rows and, for an expert product of one token, bound the writes by the size of the
 // whole output, which is safe only when the row count is a multiple of the rows per CUDA block, as
@@ -60,13 +60,16 @@ __launch_bounds__(kQuantizeBlockSize, 1) __global__
 }
 
 // Warps per CUDA block and rows per CUDA block, from calc_nwarps and calc_rows_per_block for the
-// generic table.
+// generic table, except as noted.
 constexpr int matvec_warps(int ncols_dst) {
   return ncols_dst <= 4 ? 4 : 2;
 }
 
+// Changed from llama.cpp: 2 to 4 columns take one column's rows per CUDA block, not 2. A thread's
+// sums and their order do not depend on the rows per block, so the results are the same, and the
+// grid of a matrix with few rows keeps as many CUDA blocks as one column gives it.
 constexpr int matvec_rows_per_block(GgmlType type, int ncols_dst, bool small_k) {
-  if (ncols_dst == 1) {
+  if (ncols_dst <= 4) {
     if (small_k) {
       return matvec_warps(ncols_dst);
     }
@@ -222,14 +225,17 @@ __launch_bounds__(matvec_warps(ncols_dst) * kWarpSize, 1) __global__
 // partial sums (zeros past the first row_threads threads) to the first warp's and then reduces
 // across the warp, halving the shuffle distance from 16; the shuffles that cross the
 // row_threads boundary only add zeros. So the results equal llama.cpp's bit for bit.
+// With ncols_dst columns, a row's threads compute every column from the same weight blocks, each
+// column's sums meeting as for one column: each column's results equal its one-column product's.
 // With glu, as in mul_mat_vec_q.
-template <GgmlType type, int row_threads, bool glu>
+template <GgmlType type, int row_threads, int ncols_dst, bool glu>
 __launch_bounds__(4 * kWarpSize, 1) __global__
     void mul_mat_vec_q_packed(const void* __restrict__ vx, const void* __restrict__ vgate,
                               const void* __restrict__ vy, const std::int32_t* __restrict__ ids,
                               float* __restrict__ dst, const std::uint32_t ncols_x,
                               const std::uint32_t nrows_x, const std::uint32_t nchannels_y,
-                              const std::uint32_t stride_row_x,
+                              const std::uint32_t stride_row_x, const std::uint32_t stride_col_y,
+                              const std::uint32_t stride_col_dst,
                               const std::uint32_t stride_channel_x,
                               const std::uint32_t stride_channel_y,
                               const std::uint32_t stride_channel_dst, const std::uint32_t slots) {
@@ -270,48 +276,61 @@ __launch_bounds__(4 * kWarpSize, 1) __global__
   const int kbx = t / (qi / vdr);
   const int kqs = vdr * (t % (qi / vdr));
 
-  float tmp = 0.0f;
-  [[maybe_unused]] float tmp_gate = 0.0f;
+  float tmp[ncols_dst] = {0.0f};
+  [[maybe_unused]] float tmp_gate[ncols_dst] = {0.0f};
   if (row < nrows_x && kbx < blocks_per_row_x) {
     const int kbx_x = channel_x * stride_channel_x + row * stride_row_x + kbx;
-    tmp += traits::vec_dot(vx, &y[kbx * (qk / QK8_1)], kbx_x, kqs);
-    if constexpr (glu) {
-      tmp_gate += traits::vec_dot(vgate, &y[kbx * (qk / QK8_1)], kbx_x, kqs);
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+      const block_q8_1* yj = &y[j * stride_col_y + kbx * (qk / QK8_1)];
+      tmp[j] += traits::vec_dot(vx, yj, kbx_x, kqs);
+      if constexpr (glu) {
+        tmp_gate[j] += traits::vec_dot(vgate, yj, kbx_x, kqs);
+      }
     }
   }
 
   if constexpr (row_threads > kWarpSize) {
     // two warps per row: the second hands its partial sums to the first
-    __shared__ float second_warp[rows_per_cuda_block][kWarpSize];
-    [[maybe_unused]] __shared__ float second_warp_gate[glu ? rows_per_cuda_block : 1][kWarpSize];
+    __shared__ float second_warp[ncols_dst][rows_per_cuda_block][kWarpSize];
+    [[maybe_unused]] __shared__ float second_warp_gate[glu ? ncols_dst : 1]
+                                                      [glu ? rows_per_cuda_block : 1][kWarpSize];
     const bool second = t >= kWarpSize;
     if (second) {
-      second_warp[row_in_block][threadIdx.x] = tmp;
-      if constexpr (glu) {
-        second_warp_gate[row_in_block][threadIdx.x] = tmp_gate;
+#pragma unroll
+      for (int j = 0; j < ncols_dst; ++j) {
+        second_warp[j][row_in_block][threadIdx.x] = tmp[j];
+        if constexpr (glu) {
+          second_warp_gate[j][row_in_block][threadIdx.x] = tmp_gate[j];
+        }
       }
     }
     __syncthreads();
     if (second) {
       return;
     }
-    tmp += second_warp[row_in_block][threadIdx.x];
-    if constexpr (glu) {
-      tmp_gate += second_warp_gate[row_in_block][threadIdx.x];
+#pragma unroll
+    for (int j = 0; j < ncols_dst; ++j) {
+      tmp[j] += second_warp[j][row_in_block][threadIdx.x];
+      if constexpr (glu) {
+        tmp_gate[j] += second_warp_gate[j][row_in_block][threadIdx.x];
+      }
     }
   }
 
-  tmp = warp_reduce_sum<lanes>(tmp);
-  if constexpr (glu) {
-    tmp_gate = warp_reduce_sum<lanes>(tmp_gate);
-  }
-
-  if (t == 0 && row < nrows_x) {
-    float result = tmp;
+#pragma unroll
+  for (int j = 0; j < ncols_dst; ++j) {
+    tmp[j] = warp_reduce_sum<lanes>(tmp[j]);
     if constexpr (glu) {
-      result *= silu(tmp_gate);
+      tmp_gate[j] = warp_reduce_sum<lanes>(tmp_gate[j]);
     }
-    dst[channel_dst * stride_channel_dst + row] = result;
+    if (t == 0 && row < nrows_x) {
+      float result = tmp[j];
+      if constexpr (glu) {
+        result *= silu(tmp_gate[j]);
+      }
+      dst[channel_dst * stride_channel_dst + j * stride_col_dst + row] = result;
+    }
   }
 }
 
@@ -370,7 +389,7 @@ template <GgmlType type> bool use_small_k(std::uint32_t ncols_x) {
   return nwarps > 1 && blocks_per_row_x < nwarps * blocks_per_iter_1warp;
 }
 
-template <GgmlType type, int row_threads>
+template <GgmlType type, int row_threads, int ncols_dst>
 Status launch_packed(const void* vx, const void* vgate, const void* vy, const std::int32_t* ids,
                      float* dst, const MatvecShape& s, cudaStream_t stream) {
   constexpr int rows_per_block = 4 * kWarpSize / row_threads;
@@ -380,13 +399,15 @@ Status launch_packed(const void* vx, const void* vgate, const void* vy, const st
   const dim3 grid(static_cast<unsigned>(nblocks), s.nchannels_dst, 1);
   const dim3 block(kWarpSize, 4, 1);
   if (vgate != nullptr) {
-    mul_mat_vec_q_packed<type, row_threads, true><<<grid, block, 0, stream>>>(
+    mul_mat_vec_q_packed<type, row_threads, ncols_dst, true><<<grid, block, 0, stream>>>(
         vx, vgate, vy, ids, dst, s.ncols_x, s.nrows_x, s.nchannels_y, s.stride_row_x,
-        s.stride_channel_x, s.stride_channel_y, s.stride_channel_dst, s.slots);
+        s.stride_col_y, s.stride_col_dst, s.stride_channel_x, s.stride_channel_y,
+        s.stride_channel_dst, s.slots);
   } else {
-    mul_mat_vec_q_packed<type, row_threads, false><<<grid, block, 0, stream>>>(
+    mul_mat_vec_q_packed<type, row_threads, ncols_dst, false><<<grid, block, 0, stream>>>(
         vx, nullptr, vy, ids, dst, s.ncols_x, s.nrows_x, s.nchannels_y, s.stride_row_x,
-        s.stride_channel_x, s.stride_channel_y, s.stride_channel_dst, s.slots);
+        s.stride_col_y, s.stride_col_dst, s.stride_channel_x, s.stride_channel_y,
+        s.stride_channel_dst, s.slots);
   }
   COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
   return Status::ok();
@@ -408,26 +429,33 @@ template <GgmlType type> int packed_row_threads(std::uint32_t ncols_x) {
   return row_threads;
 }
 
-template <GgmlType type>
-Status launch_one_column(const void* vx, const void* vgate, const void* vy, const std::int32_t* ids,
-                         float* dst, const MatvecShape& s, cudaStream_t stream) {
+// ncols_dst columns (up to 4) of rows short enough for mul_mat_vec_q_packed, or else of
+// mul_mat_vec_q, whose 2 to 4 column products equal their one-column products too.
+template <GgmlType type, int ncols_dst>
+Status launch_columns(const void* vx, const void* vgate, const void* vy, const std::int32_t* ids,
+                      float* dst, const MatvecShape& s, cudaStream_t stream) {
+  static_assert(ncols_dst >= 1 && ncols_dst <= 4, "packed products of 1 to 4 columns");
   switch (packed_row_threads<type>(s.ncols_x)) {
   case 2:
-    return launch_packed<type, 2>(vx, vgate, vy, ids, dst, s, stream);
+    return launch_packed<type, 2, ncols_dst>(vx, vgate, vy, ids, dst, s, stream);
   case 4:
-    return launch_packed<type, 4>(vx, vgate, vy, ids, dst, s, stream);
+    return launch_packed<type, 4, ncols_dst>(vx, vgate, vy, ids, dst, s, stream);
   case 8:
-    return launch_packed<type, 8>(vx, vgate, vy, ids, dst, s, stream);
+    return launch_packed<type, 8, ncols_dst>(vx, vgate, vy, ids, dst, s, stream);
   case 16:
-    return launch_packed<type, 16>(vx, vgate, vy, ids, dst, s, stream);
+    return launch_packed<type, 16, ncols_dst>(vx, vgate, vy, ids, dst, s, stream);
   case 32:
-    return launch_packed<type, 32>(vx, vgate, vy, ids, dst, s, stream);
+    return launch_packed<type, 32, ncols_dst>(vx, vgate, vy, ids, dst, s, stream);
   case 64:
-    return launch_packed<type, 64>(vx, vgate, vy, ids, dst, s, stream);
+    return launch_packed<type, 64, ncols_dst>(vx, vgate, vy, ids, dst, s, stream);
   default:
-    return use_small_k<type>(s.ncols_x)
-               ? launch_matvec<type, 1, true>(vx, vgate, vy, ids, dst, s, stream)
-               : launch_matvec<type, 1, false>(vx, vgate, vy, ids, dst, s, stream);
+    if constexpr (ncols_dst == 1) {
+      return use_small_k<type>(s.ncols_x)
+                 ? launch_matvec<type, 1, true>(vx, vgate, vy, ids, dst, s, stream)
+                 : launch_matvec<type, 1, false>(vx, vgate, vy, ids, dst, s, stream);
+    } else {
+      return launch_matvec<type, ncols_dst, false>(vx, vgate, vy, ids, dst, s, stream);
+    }
   }
 }
 
@@ -446,17 +474,17 @@ Status launch_for_type(const void* vx, const void* vgate, const void* vy, const 
       return Status(StatusCode::kInvalidArgument,
                     "ggml_matvec: more expert channels than a grid holds");
     }
-    return launch_one_column<type>(vx, vgate, vy, ids, dst, flat, stream);
+    return launch_columns<type, 1>(vx, vgate, vy, ids, dst, flat, stream);
   }
   switch (s.ncols_dst) {
   case 1:
-    return launch_one_column<type>(vx, vgate, vy, ids, dst, s, stream);
+    return launch_columns<type, 1>(vx, vgate, vy, ids, dst, s, stream);
   case 2:
-    return launch_matvec<type, 2, false>(vx, vgate, vy, ids, dst, s, stream);
+    return launch_columns<type, 2>(vx, vgate, vy, ids, dst, s, stream);
   case 3:
-    return launch_matvec<type, 3, false>(vx, vgate, vy, ids, dst, s, stream);
+    return launch_columns<type, 3>(vx, vgate, vy, ids, dst, s, stream);
   case 4:
-    return launch_matvec<type, 4, false>(vx, vgate, vy, ids, dst, s, stream);
+    return launch_columns<type, 4>(vx, vgate, vy, ids, dst, s, stream);
   case 5:
     return launch_matvec<type, 5, false>(vx, vgate, vy, ids, dst, s, stream);
   case 6:

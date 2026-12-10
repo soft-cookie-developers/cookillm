@@ -13,6 +13,7 @@ namespace {
 constexpr int kWarps = 4;
 // State rows (value indices) per block: each warp takes every kWarps-th of them.
 constexpr int kRowsPerBlock = 16;
+static_assert(kRowsPerBlock % kWarps == 0);
 constexpr int kMaxPerLane = static_cast<int>(kMaxDeltaHeadDim / 32);
 
 __device__ inline float warp_sum(float value) {
@@ -71,19 +72,54 @@ __global__ void conv_state_kernel(const float* in, std::int64_t in_stride, float
 
 // Grid (row chunks, value heads). Each warp takes the step's rows in order, so that rows of one
 // slot see each other's state: for each it normalizes q and k itself, holding the key values
-// i = lane + 32 m, then updates whole state rows, which are independent.
+// i = lane + 32 m, then updates whole state rows, which are independent. A warp's state rows
+// stay in registers while consecutive rows name the same slot, and go back to memory when the
+// slot changes or the step ends; each update is the one a step of that row alone computes from
+// the state in memory, so the results are the same bit for bit. PerLane, the key values a lane
+// holds, is a template argument so that the loops unroll and the rows stay in registers.
+template <int PerLane>
 __global__ void gated_delta_step_f32_kernel(float* out, const float* conv, std::int64_t width,
                                             const float* beta_alpha, const float* dt_bias,
                                             const float* a, float* state, std::int64_t slot_count,
                                             const std::int32_t* slots, int n, int key_heads,
                                             int value_heads, int dim, float eps, float* saved) {
+  constexpr int kRowsPerWarp = kRowsPerBlock / kWarps;
   const int h = blockIdx.y;
   const int lane = threadIdx.x % 32;
   const int warp = threadIdx.x / 32;
   const int row_start = blockIdx.x * kRowsPerBlock;
-  const int per_lane = (dim + 31) / 32;
+  constexpr int per_lane = PerLane;
   const int kh = h % key_heads;
   const float scale = rsqrtf(static_cast<float>(dim));
+
+  // values[r] holds the warp's state row row_start + warp + kWarps r of slot `held`.
+  float values[kRowsPerWarp][PerLane];
+  std::int32_t held = -1;
+  const auto state_row = [&](std::int32_t slot, int j) {
+    return state + ((static_cast<std::int64_t>(slot) * value_heads + h) * dim + j) * dim;
+  };
+  const auto store = [&] {
+    if (held < 0) {
+      return;
+    }
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+      const int j = row_start + warp + kWarps * r;
+      if (j >= dim) {
+        break;
+      }
+      float* s_row = state_row(held, j);
+#pragma unroll
+      for (int m = 0; m < per_lane; ++m) {
+        const int i = lane + 32 * m;
+        if (i < dim) {
+          s_row[i] = values[r][m];
+        }
+      }
+    }
+    held = -1;
+  };
+
   for (int t = 0; t < n; ++t) {
     const std::int32_t slot = slots[t];
     float* y = out + (static_cast<std::int64_t>(t) * value_heads + h) * dim;
@@ -95,15 +131,33 @@ __global__ void gated_delta_step_f32_kernel(float* out, const float* conv, std::
       }
       continue;
     }
+    if (slot != held) {
+      store();
+#pragma unroll
+      for (int r = 0; r < kRowsPerWarp; ++r) {
+        const int j = row_start + warp + kWarps * r;
+        if (j >= dim) {
+          break;
+        }
+        const float* s_row = state_row(slot, j);
+#pragma unroll
+        for (int m = 0; m < per_lane; ++m) {
+          const int i = lane + 32 * m;
+          values[r][m] = i < dim ? s_row[i] : 0.0f;
+        }
+      }
+      held = slot;
+    }
     const float* row = conv + t * width;
     const float* q_in = row + kh * dim;
     const float* k_in = row + (key_heads + kh) * dim;
     const float* v = row + 2 * key_heads * dim + h * dim;
 
-    float q[kMaxPerLane];
-    float k[kMaxPerLane];
+    float q[PerLane];
+    float k[PerLane];
     float q_sq = 0.0f;
     float k_sq = 0.0f;
+#pragma unroll
     for (int m = 0; m < per_lane; ++m) {
       const int i = lane + 32 * m;
       q[m] = i < dim ? q_in[i] : 0.0f;
@@ -113,6 +167,7 @@ __global__ void gated_delta_step_f32_kernel(float* out, const float* conv, std::
     }
     const float q_inv = rsqrtf(warp_sum(q_sq) + eps);
     const float k_inv = rsqrtf(warp_sum(k_sq) + eps);
+#pragma unroll
     for (int m = 0; m < per_lane; ++m) {
       q[m] *= q_inv;
       k[m] *= k_inv;
@@ -124,32 +179,34 @@ __global__ void gated_delta_step_f32_kernel(float* out, const float* conv, std::
     const float softplus = z > 20.0f ? z : log1pf(expf(z));
     const float g = expf(softplus * a[h]);
 
-    float* s = state + ((static_cast<std::int64_t>(slot) * value_heads + h) * dim) * dim;
-    for (int j = row_start + warp; j < row_start + kRowsPerBlock && j < dim; j += kWarps) {
-      float* s_row = s + static_cast<std::int64_t>(j) * dim;
+#pragma unroll
+    for (int r = 0; r < kRowsPerWarp; ++r) {
+      const int j = row_start + warp + kWarps * r;
+      if (j >= dim) {
+        break;
+      }
       float* saved_row =
           saved != nullptr
               ? saved + ((static_cast<std::int64_t>(t) * value_heads + h) * dim + j) * dim
               : nullptr;
-      float values[kMaxPerLane];
       float dot = 0.0f;
+#pragma unroll
       for (int m = 0; m < per_lane; ++m) {
-        const int i = lane + 32 * m;
-        values[m] = i < dim ? s_row[i] * g : 0.0f;
-        dot += values[m] * k[m];
+        if (lane + 32 * m < dim) {
+          values[r][m] *= g;
+        }
+        dot += values[r][m] * k[m];
       }
       const float d = (v[j] - warp_sum(dot)) * beta;
       float out_dot = 0.0f;
+#pragma unroll
       for (int m = 0; m < per_lane; ++m) {
         const int i = lane + 32 * m;
-        values[m] += k[m] * d;
-        if (i < dim) {
-          s_row[i] = values[m];
-          if (saved_row != nullptr) {
-            saved_row[i] = values[m];
-          }
+        values[r][m] += k[m] * d;
+        if (saved_row != nullptr && i < dim) {
+          saved_row[i] = values[r][m];
         }
-        out_dot += values[m] * q[m];
+        out_dot += values[r][m] * q[m];
       }
       out_dot = warp_sum(out_dot);
       if (lane == 0) {
@@ -157,6 +214,7 @@ __global__ void gated_delta_step_f32_kernel(float* out, const float* conv, std::
       }
     }
   }
+  store();
 }
 
 } // namespace
@@ -210,13 +268,42 @@ Status gated_delta_step_f32(CudaBackend& backend, const TensorView& out, const T
   }
   const dim3 grid(static_cast<unsigned>((dim + kRowsPerBlock - 1) / kRowsPerBlock),
                   static_cast<unsigned>(value_heads));
-  gated_delta_step_f32_kernel<<<grid, kWarps * 32, 0, backend.stream()>>>(
-      static_cast<float*>(out.data()), static_cast<const float*>(conv.data()), conv.shape()[1],
-      static_cast<const float*>(beta_alpha.data()), static_cast<const float*>(dt_bias.data()),
-      static_cast<const float*>(a.data()), static_cast<float*>(state.data()), state.shape()[0],
-      static_cast<const std::int32_t*>(slots.data()), static_cast<int>(n),
-      static_cast<int>(key_heads), static_cast<int>(value_heads), static_cast<int>(dim), eps,
-      history.rank() != 0 ? static_cast<float*>(history.data()) : nullptr);
+  const auto launch = [&](auto kernel) {
+    kernel<<<grid, kWarps * 32, 0, backend.stream()>>>(
+        static_cast<float*>(out.data()), static_cast<const float*>(conv.data()), conv.shape()[1],
+        static_cast<const float*>(beta_alpha.data()), static_cast<const float*>(dt_bias.data()),
+        static_cast<const float*>(a.data()), static_cast<float*>(state.data()), state.shape()[0],
+        static_cast<const std::int32_t*>(slots.data()), static_cast<int>(n),
+        static_cast<int>(key_heads), static_cast<int>(value_heads), static_cast<int>(dim), eps,
+        history.rank() != 0 ? static_cast<float*>(history.data()) : nullptr);
+  };
+  static_assert(kMaxPerLane == 8);
+  switch ((dim + 31) / 32) {
+  case 1:
+    launch(gated_delta_step_f32_kernel<1>);
+    break;
+  case 2:
+    launch(gated_delta_step_f32_kernel<2>);
+    break;
+  case 3:
+    launch(gated_delta_step_f32_kernel<3>);
+    break;
+  case 4:
+    launch(gated_delta_step_f32_kernel<4>);
+    break;
+  case 5:
+    launch(gated_delta_step_f32_kernel<5>);
+    break;
+  case 6:
+    launch(gated_delta_step_f32_kernel<6>);
+    break;
+  case 7:
+    launch(gated_delta_step_f32_kernel<7>);
+    break;
+  default:
+    launch(gated_delta_step_f32_kernel<8>);
+    break;
+  }
   COOKILLM_CUDA_RETURN_IF_ERROR(cudaGetLastError());
   return Status::ok();
 }
