@@ -23,10 +23,14 @@ vLLM prefills a prompt with chunked kernels while the engine feeds it one token 
 exact equality is not expected anywhere.
 
 Each prompt's engine output is saved under <engine_dir>; a prompt whose output is already there
-is judged from it without running the engine again.
+is judged from it without running the engine again, so give each step size its own directory.
 
-usage: compare.py <cookillm-score> <model_dir> <golden_dir> <spread_dir> <engine_dir>
-                  <results.json> [prompt names...]
+--step-tokens is passed to cookillm-score: the rows of each prompt step, half from each sequence.
+Without it cookillm-score takes steps of 8, which never reach the kernels of longer prompt steps
+(goldens_steps.sh runs the steps the engine uses).
+
+usage: compare.py [--step-tokens N] <cookillm-score> <model_dir> <golden_dir> <spread_dir>
+                  <engine_dir> <results.json> [prompt names...]
 """
 
 import json
@@ -75,7 +79,7 @@ class PeakMemory:
         self._thread.join()
 
 
-def run_engine(score, model_dir, golden):
+def run_engine(score, model_dir, golden, step_tokens):
     ids = golden["prompt_ids"] + golden["output_ids"]
     with tempfile.NamedTemporaryFile("w", suffix=".ids") as ids_file:
         ids_file.write(" ".join(map(str, ids)))
@@ -85,6 +89,7 @@ def run_engine(score, model_dir, golden):
             "--ids-file", ids_file.name,
             "--prompt-tokens", str(len(golden["prompt_ids"])),
             "--top", str(ENGINE_TOP),
+            *(["--step-tokens", str(step_tokens)] if step_tokens else []),
             model_dir,
         ]
         start = time.monotonic()
@@ -104,12 +109,12 @@ def run_engine(score, model_dir, golden):
     return forced, greedy, done.stderr, seconds, memory.peak_mib
 
 
-def engine_output(score, model_dir, golden, engine_dir):
+def engine_output(score, model_dir, golden, engine_dir, step_tokens):
     """The engine's output for one prompt, from <engine_dir> if saved there, else from a run."""
     saved = Path(engine_dir) / f"{golden['name']}.json"
     if saved.exists():
         return json.loads(saved.read_text()) | {"reused": True}
-    forced, greedy, stderr, seconds, peak_mib = run_engine(score, model_dir, golden)
+    forced, greedy, stderr, seconds, peak_mib = run_engine(score, model_dir, golden, step_tokens)
     output = {"forced": forced, "greedy": greedy, "stderr": stderr, "seconds": round(seconds, 1),
               "peak_gpu_mib": peak_mib}
     saved.parent.mkdir(parents=True, exist_ok=True)
@@ -159,7 +164,12 @@ MEMORY_LINE = re.compile(r"memory: .* = ([0-9.]+) GiB")
 
 
 def main():
-    score, model_dir, golden_dir, spread_dir, engine_dir, results_file, *only = sys.argv[1:]
+    args = sys.argv[1:]
+    step_tokens = None
+    if args[:1] == ["--step-tokens"]:
+        step_tokens = int(args[1])
+        args = args[2:]
+    score, model_dir, golden_dir, spread_dir, engine_dir, results_file, *only = args
     run = json.loads((Path(golden_dir) / "run.json").read_text())
     names = [p["name"] for p in run["prompts"] if not only or p["name"] in only]
     scored = spread.scored_positions(golden_dir, spread_dir, names)
@@ -168,7 +178,7 @@ def main():
     results = {}
     for name in names:
         golden = spread.load(golden_dir, name)
-        output = engine_output(score, model_dir, golden, engine_dir)
+        output = engine_output(score, model_dir, golden, engine_dir, step_tokens)
         result = compare_prompt(golden, output["forced"], output["greedy"], scored[name])
         result["prompt_tokens"] = len(golden["prompt_ids"])
         result["seconds"] = output["seconds"]
@@ -209,7 +219,8 @@ def main():
                    "pass": memory_gb is not None and memory_gb < MEMORY_LIMIT_GB},
     }
     print(json.dumps(verdict, indent=2))
-    Path(results_file).write_text(json.dumps({"verdict": verdict, "prompts": results}, indent=2))
+    Path(results_file).write_text(json.dumps(
+        {"step_tokens": step_tokens or 8, "verdict": verdict, "prompts": results}, indent=2))
 
 
 if __name__ == "__main__":

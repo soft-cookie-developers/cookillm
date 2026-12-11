@@ -11,11 +11,23 @@ spread of a second build of the reference (llama.cpp on the CPU against llama.cp
 a grid of 1/16 nat. The max is reported beside them and not judged: it is one position, and
 llama.cpp misses it against itself across builds.
 
-Run it at the default step, and also at the steps the change touches.
+`cookillm-score` takes steps of 8 rows by default. That reaches the matrix kernels of the types
+whose matrix-vector kernel stops below 8 columns, but not the rest of the prompt path: prompt
+attention and the tiled indexer need 16 rows or more, and types such as IQ1_M stay on the
+matrix-vector kernel up to 8 (#72). So every engine change
+runs the goldens at steps of 8, 256, 1024 and 2048 (what serve and generate take by default), each
+judged by the same rule:
 
-## Perplexity per prompt step (every change to the prompt path)
+```bash
+tools/golden/goldens_steps.sh build/gpu <golden dir> <spread dir> <out dir>
+```
 
-Decided in issue #56. The goldens' p99 comes from 56 prompts, and a few of them dominate its 1%
+It takes about 8 minutes a step and exits 1 when any step fails.
+
+## Perplexity per prompt step (every engine change)
+
+Decided in issue #56. It runs for every engine change, at all five steps: #63 moved four of them
+while the gate of the time ran only the default. The goldens' p99 comes from 56 prompts, and a few of them dominate its 1%
 tail. Paths that differ only in rounding move it by up to about 0.15, so it cannot see a small
 change on the prompt path. This check scores 32,764 positions per step:
 
