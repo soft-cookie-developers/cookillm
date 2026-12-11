@@ -80,57 +80,103 @@ Result<std::int32_t> Sampler::choose(std::span<const float> logits, std::int32_t
   // enough that the cut does not depend on summation order.
   const double temperature = params_.temperature;
   const double top = *std::max_element(logits.begin(), logits.end()) / temperature;
-  probs_.resize(logits.size());
+  const std::size_t vocab = logits.size();
+  probs_.resize(vocab);
   double total = 0.0;
-  for (std::size_t i = 0; i < logits.size(); ++i) {
+  for (std::size_t i = 0; i < vocab; ++i) {
     probs_[i] = std::exp(logits[i] / temperature - top);
     total += probs_[i];
   }
-  order_.resize(logits.size());
-  std::iota(order_.begin(), order_.end(), 0);
-  std::sort(order_.begin(), order_.end(), [&](std::int32_t a, std::int32_t b) {
-    return probs_[static_cast<std::size_t>(a)] < probs_[static_cast<std::size_t>(b)];
-  });
 
-  // Top-k: the first kept token in ascending order is the k-th most probable, or an earlier one of
-  // the same probability.
-  std::size_t first = 0;
-  const auto prob_at = [&](std::size_t i) { return probs_[static_cast<std::size_t>(order_[i])]; };
-  if (params_.top_k > 0 && static_cast<std::size_t>(params_.top_k) < order_.size()) {
-    first = order_.size() - static_cast<std::size_t>(params_.top_k);
-    while (first > 0 && prob_at(first - 1) == prob_at(first)) {
-      --first;
+  // order_ holds the tokens most probable first, ties by token id; only its first `ordered`
+  // entries are in that order, and the rest are each no more probable than any of those. The cuts
+  // and the draw read the head of the distribution, so only the head is ever ordered.
+  order_.resize(vocab);
+  std::iota(order_.begin(), order_.end(), 0);
+  std::size_t ordered = 0;
+  const auto more_probable = [&](std::int32_t a, std::int32_t b) {
+    const double pa = probs_[static_cast<std::size_t>(a)];
+    const double pb = probs_[static_cast<std::size_t>(b)];
+    return pa > pb || (pa == pb && a < b);
+  };
+  const auto order_to = [&](std::size_t n) {
+    n = std::min(n, vocab);
+    if (n > ordered) {
+      std::partial_sort(order_.begin() + static_cast<std::ptrdiff_t>(ordered),
+                        order_.begin() + static_cast<std::ptrdiff_t>(n), order_.end(),
+                        more_probable);
+      ordered = n;
     }
+  };
+  const auto prob_at = [&](std::size_t i) { return probs_[static_cast<std::size_t>(order_[i])]; };
+  // A longer head to order when the one ordered so far runs out.
+  const auto grow = [&]() { order_to(std::max<std::size_t>(64, ordered * 8)); };
+
+  // The kept tokens are order_[0, kept_count).
+  std::size_t kept_count = vocab;
+  // Top-k: the k most probable, and every token as probable as the k-th.
+  if (params_.top_k > 0 && static_cast<std::size_t>(params_.top_k) < vocab) {
+    const auto k = static_cast<std::size_t>(params_.top_k);
+    order_to(k);
+    const double kth = prob_at(k - 1);
+    kept_count = static_cast<std::size_t>(
+        std::count_if(probs_.begin(), probs_.end(), [&](double p) { return p >= kth; }));
+    order_to(kept_count);
     total = 0.0;
-    for (std::size_t i = first; i < order_.size(); ++i) {
+    for (std::size_t i = kept_count; i-- > 0;) {
       total += prob_at(i);
     }
   }
-  // Top-p over what top-k kept: everything before the first kept token has a cumulative
-  // probability of at most 1 - top_p.
+  // Top-p over what top-k kept: in ascending order of probability, every token whose cumulative
+  // probability, its own included, is at most 1 - top_p of the kept mass is dropped, the most
+  // probable never.
   if (params_.top_p < 1.0f) {
     const double cut = (1.0 - static_cast<double>(params_.top_p)) * total;
-    double cumulative = 0.0;
-    while (first + 1 < order_.size()) {
-      cumulative += prob_at(first);
-      if (cumulative > cut) {
-        break;
+    if (kept_count < vocab) {
+      double cumulative = 0.0;
+      while (kept_count > 1) {
+        cumulative += prob_at(kept_count - 1);
+        if (cumulative > cut) {
+          break;
+        }
+        --kept_count;
       }
-      ++first;
+    } else {
+      // Every token is still kept: grow the head from the most probable until what lies past it
+      // is at most the cut.
+      double head = 0.0;
+      std::size_t n = 0;
+      while (n < vocab) {
+        if (n == ordered) {
+          grow();
+        }
+        head += prob_at(n);
+        ++n;
+        if (total - head <= cut) {
+          break;
+        }
+      }
+      kept_count = n;
     }
   }
-  double kept = 0.0;
-  for (std::size_t i = first; i < order_.size(); ++i) {
-    kept += probs_[static_cast<std::size_t>(order_[i])];
+  // The kept mass, summed from the least probable kept token up when the cuts left a head.
+  double kept = total;
+  if (kept_count < vocab) {
+    kept = 0.0;
+    for (std::size_t i = kept_count; i-- > 0;) {
+      kept += prob_at(i);
+    }
   }
   // A draft keeps its place with its probability among the kept tokens; past that, the draw below
   // leaves it out.
   double left_out = 0.0;
   if (draft >= 0) {
-    const auto at =
-        std::find(order_.begin() + static_cast<std::ptrdiff_t>(first), order_.end(), draft);
-    if (at != order_.end()) {
-      const double p = probs_[static_cast<std::size_t>(draft)];
+    const double p = probs_[static_cast<std::size_t>(draft)];
+    bool inside = kept_count == vocab;
+    if (!inside) {
+      inside = more_probable(draft, order_[kept_count - 1]) || draft == order_[kept_count - 1];
+    }
+    if (inside) {
       if (std::uniform_real_distribution<double>(0.0, kept)(generator_) < p || kept - p <= 0.0) {
         return draft;
       }
@@ -140,12 +186,15 @@ Result<std::int32_t> Sampler::choose(std::span<const float> logits, std::int32_t
   // Walk from the most probable down, so that rounding in the draw lands on a kept token.
   double draw = std::uniform_real_distribution<double>(0.0, kept - left_out)(generator_);
   std::int32_t last = -1;
-  for (std::size_t i = order_.size(); i-- > first;) {
+  for (std::size_t i = 0; i < kept_count; ++i) {
+    if (i == ordered) {
+      grow();
+    }
     if (left_out > 0.0 && order_[i] == draft) {
       continue;
     }
     last = order_[i];
-    draw -= probs_[static_cast<std::size_t>(order_[i])];
+    draw -= prob_at(i);
     if (draw < 0.0) {
       return order_[i];
     }
