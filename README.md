@@ -36,6 +36,9 @@ Other GPUs, quantizations and models are not supported. A Metal backend is on th
 - **MTP speculative decoding.** The model's multi-token prediction block drafts one token ahead,
   and the same step checks it. Greedy output is identical to plain decoding, and sampled output
   keeps the exact distribution.
+- **Sampling on the head of the distribution.** Top-k, top-p and the draw order only the most
+  probable tokens they need, not the whole vocabulary, so sampled decoding runs close to greedy
+  speed. Ties break by token id, so a seed gives the same tokens every run.
 - **OpenAI-compatible server.** `cookillm-serve` serves `/v1/chat/completions` (streamed or not),
   `/v1/models` and `/health`, with several requests in flight at once, using llama.cpp's tokenizer
   and chat template.
@@ -113,19 +116,19 @@ probability, for comparison with llama.cpp (`tools/ref/perplexity_llamacpp.sh`).
 
 ## Numbers
 
-### Measured on this machine
+### Measured
 
-RTX 3090 24 GB, Ryzen 7 5800X, PCIe 4.0 NVMe, Arch Linux, CUDA 13.5. All three engines load the
-same GGUF file and read the same prompt token ids. Greedy decoding, 256 new tokens, end-of-sequence
-ignored.
+RTX 3090 24 GB, Ryzen 7 5800X, PCIe 4.0 NVMe, Linux, CUDA 13.5. All three engines load the same
+GGUF file and read the same prompt token ids. Greedy decoding, 256 new tokens, end-of-sequence
+ignored, unless a table says otherwise. Each table names the cookiLLM commit it was measured on.
+Later commits up to main at 89e7dcc leave those code paths unchanged unless a table says so.
 
-- cookiLLM: main at 5041480. The long fills ran on 17187c5, the commit before MTP, which did not
-  change the code they use.
+- cookiLLM: as named per table.
 - llama.cpp: commit 7c02357. `llama-server` with `-ngl 99 -fa on`; `llama-bench` for the long
   fills and the decode after them.
 - ollama: 0.40.21, which runs the model through its bundled llama-server.
 
-**Decode, f16 cache (tok/s)**
+**Decode, f16 cache (tok/s)**, cookiLLM at 5041480
 
 | Prompt | cookiLLM | llama.cpp | ollama |
 |---|---|---|---|
@@ -135,7 +138,7 @@ ignored.
 
 Median of three runs.
 
-**Decode after filling the cache, q4_0 cache (tok/s)**
+**Decode after filling the cache, q4_0 cache (tok/s)**, cookiLLM at 17187c5
 
 | Context filled | cookiLLM | llama.cpp |
 |---|---|---|
@@ -154,26 +157,37 @@ Two prompts sent at once, two slots, time until both finish; f16 cache.
 |---|---|---|---|
 | 4K tokens | 1.61 s | 1.66 s | 2.34 s |
 | 16K tokens | 6.58 s | 6.56 s | 8.15 s |
-| 64K tokens | 32.0 s | 28.5 s | 33.7 s |
+| 64K tokens | 28.3 s | 28.5 s | 33.7 s |
 
-llama.cpp runs with `-np 2 -b 2048 -ub 2048`, ollama with a batch of 1024 (its best of the
-settings tried). cookiLLM's prompts carry 22 tokens of chat template more than the others'.
+cookiLLM at 5041480 for 4K and 16K, at 6d61c4f for 64K. llama.cpp runs with
+`-np 2 -b 2048 -ub 2048`, ollama with a batch of 1024 (its best of the settings tried). cookiLLM's
+prompts carry 22 tokens of chat template more than the others'.
 
 One prompt filling a q4_0 cache, time to the first new token.
 
 | Prompt | cookiLLM | llama.cpp |
 |---|---|---|
-| 262K | 66.5 s (3,940 tok/s) | 68.2 s (3,842 tok/s) |
-| 524K | 173.5 s (3,023 tok/s) | 167.0 s (3,139 tok/s) |
+| 262K | 62.4 s (4,201 tok/s) | 68.2 s (3,842 tok/s) |
+| 524K | 143.6 s (3,651 tok/s) | 167.0 s (3,139 tok/s) |
 | 1M | 648.5 s (1,617 tok/s) | 990.3 s (1,059 tok/s) |
 
-**MTP.** `cookillm-generate --kv q4_0`, greedy, 512 new tokens. The output is identical to plain
-decoding in both runs.
+cookiLLM at a9ab327 for 262K and 524K, at 17187c5 for 1M.
 
-| Prompt | Plain | `--mtp` | Drafts accepted |
-|---|---|---|---|
-| 491 tokens | 154.5 tok/s | 178.3 tok/s | 81.6% |
-| 4K tokens | 145.3 tok/s | 165.0 tok/s | 76.6% |
+**MTP.** `cookillm-generate --kv q4_0`, greedy, 256 new tokens on each of the 56 golden prompts,
+cookiLLM at 6d61c4f. The output is identical to plain decoding on all 56.
+
+| | Plain | `--mtp` | Speedup, mean per prompt | Drafts accepted, mean per prompt (pooled) | Range |
+|---|---|---|---|---|---|
+| 56 prompts | 159.6 tok/s | 208.0 tok/s | 1.30x | 81.9% (81.5%) | 64.5% to 99.2% |
+
+**Server.** `cookillm-serve --kv q4_0 --mtp`, 2 slots of 128K, 512 new tokens per request,
+cookiLLM at c3e9119 (the sampler change, on 6d61c4f).
+
+| Sampling | 1 request | 2 requests at once, total |
+|---|---|---|
+| Greedy | 181.1 tok/s | 264.2 tok/s |
+| Temperature 1.0, top-p 0.95, top-k 20 | 150.8 tok/s | 201.3 tok/s |
+| Temperature 0.7, top-p 0.8, top-k 20, presence 1.5 | 151.2 tok/s | 204.9 tok/s |
 
 ### Published by others
 
@@ -196,32 +210,54 @@ Speed changes never move an accuracy bar. Every change passes a fixed gate befor
    own CUDA kernels, most of them bit for bit.
 2. **Goldens.** 56 prompts are scored position by position against llama.cpp on the GPU. The p50,
    p90 and p99 of the log probability gap must each stay within the spread between llama.cpp's own
-   CPU and GPU builds on the same prompts. On main they are 0.226, 0.779 and 1.702, against a
-   spread of 0.234, 0.786 and 1.731.
+   CPU and GPU builds on the same prompts, compared on a grid of 1/16 nat. The prompts are fed at
+   each prompt step size the engine uses, so both the decode kernels and the prompt path are
+   scored. On main (89e7dcc):
+
+   | Prompt step | p50 | p90 | p99 |
+   |---|---|---|---|
+   | 8 tokens | 0.226 | 0.779 | 1.702 |
+   | 256 tokens | 0.224 | 0.778 | 1.705 |
+   | 1024 tokens | 0.223 | 0.778 | 1.714 |
+   | 2048 tokens | 0.225 | 0.788 | 1.723 |
+   | llama.cpp CPU against GPU | 0.234 | 0.786 | 1.731 |
+
+   At a step of 2048 the p90 sits 0.002 above the spread, inside one cell of the grid.
 3. **Perplexity against llama.cpp** on a long text (vLLM's Apache-2.0 source), q4_0 cache:
 
    | Context | cookiLLM | llama.cpp | Same top token |
    |---|---|---|---|
-   | 16K | 1.5372 | 1.5357 (GPU), 1.5368 (CPU) | 98.4% |
-   | 262K | 1.7074 | 1.7061 | 97.8% |
+   | 16K | 1.5369 | 1.5357 (GPU), 1.5368 (CPU) | 98.4% |
+   | 262K | 1.7075 | 1.7061 | 97.8% |
    | 524K | 1.7414 | 1.7416 | 97.6% |
 
    Top-token agreement is with llama.cpp's GPU build. At 16K cookiLLM agrees with it more often
    than llama.cpp's CPU build does (98.2%). The 262K and 524K gaps are inside the standard error.
-   The 524K run is from an earlier build of the same cache path; the others are from main. The 16K
-   check also runs at every prompt step from 8 to 2048 tokens, for changes to the prompt path.
+   The 16K and 262K runs are from main (89e7dcc gives the same bytes as 6d61c4f); the 524K run is
+   from an earlier build of the same cache path. The 16K check also runs at every prompt step from
+   8 to 2048 tokens, for changes to the prompt path.
 4. **Needle retrieval.** Seven passkeys per prompt at depths from 1% to 99%, three prompts at each
    of 262K, 524K and 1M tokens: 21 of 21 found at every length, the same as llama.cpp on the same
    q4_0 cache.
+5. **Coding tasks against llama.cpp.** HumanEval+ (EvalPlus), all 164 problems, instruct sampling
+   (temperature 0.7, top-p 0.8, top-k 20, presence penalty 1.5), served by `cookillm-serve` at
+   c3e9119 and by `llama-server` at 7c02357 on the same GGUF and chat template, two runs each:
+
+   | Engine | pass@1, base | pass@1, plus |
+   |---|---|---|
+   | cookiLLM | 92.7, 92.7 | 89.6, 88.4 |
+   | llama.cpp | 91.5, 92.7 | 89.6, 89.0 |
+
+   The two engines agree within run-to-run noise.
 
 MTP changes no output: with greedy decoding the tokens are identical to plain decoding, and
 sampled decoding keeps the exact distribution.
 
 ## Roadmap
 
-- **Milestone 2 (in progress):** faster 2- to 4-token kernels for the MTP check step; prefill
-  speed at 64K and 524K, where llama.cpp is ahead; prompt attention on the f16 cache (#52); the full benchmark suite
-  against llama-server before production use (#54).
+- **Milestone 2 (in progress):** prompt attention speed against llama.cpp's flash attention
+  (#52); a faster MTP draft head with identical output; the full coding benchmark suite before
+  production use (#54).
 - **Milestone 3:** a prompt cache in host RAM, so the server resumes repeated prompts from saved
   checkpoints (#64).
 - **Smaller GPUs:** keep the most used experts on the GPU and stream the rest, targeting an 8 GB
